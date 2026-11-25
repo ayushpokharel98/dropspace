@@ -1,0 +1,118 @@
+# ==========================================
+# Version Control & CI/CD
+# ==========================================
+.git
+.gitignore
+.gitattributes
+.github
+.gitlab-ci.yml
+
+# ==========================================
+# Docker & Container Files
+# ==========================================
+Dockerfile*
+docker-compose*
+.dockerignore
+
+# ==========================================
+# Python Cache & Build Artifacts
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# ==========================================
+# Virtual Environments
+# ==========================================
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+.python-version
+
+# ==========================================
+# Environment Variables & Secrets
+# ==========================================
+.env*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# ==========================================
+# Django & DRF Specifics
+# ==========================================
+# Local SQLite databases
+*.sqlite3
+*.sqlite3-journal
+db.sqlite3
+
+# Media & Static files (usually collected during build or served via S3/CDN)
+media/
+staticfiles/
+
+# Logs
+*.log
+logs/
+
+# Celery / Background worker files
+celerybeat-schedule
+celerybeat.pid
+
+# ==========================================
+# Testing, Linting & Coverage
+# ==========================================
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+
+# ==========================================
+# IDEs, Editors & OS Junk
+# ==========================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ==========================================
+# Documentation & Frontend (if applicable)
+# ==========================================
+docs/
+*.md
+!README.md
+node_modules/

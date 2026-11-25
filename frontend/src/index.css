@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ---------- Semantic tokens: one name, two values ---------- */
+:root {
+  --canvas: #ffffff;
+  --surface: #f5f8ff;
+  --raised: #ffffff;
+  --line: #e1e8f7;
+  --ink: #051c4b;          /* the navy from the "Drop" wordmark */
+  --ink-muted: #5a6b91;
+  --accent: #0a5cff;
+}
+
+.dark {
+  --canvas: #050a1c;       /* deep navy-black: lets the logo's cyan and violet glow */
+  --surface: #0a1330;
+  --raised: #101b43;
+  --line: #1c2b5e;
+  --ink: #eaf0ff;
+  --ink-muted: #8d9fd0;
+  --accent: #3d8bff;
+}
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-accent: var(--accent);
+}
+
+/* Brand colours sampled from the logo gradient */
+@theme {
+  --color-brand-cyan: #00d4ff;
+  --color-brand-blue: #0a5cff;
+  --color-brand-violet: #7b22ff;
+  --color-brand-navy: #051c4b;
+}
+
+@layer base {
+  html { color-scheme: light; }
+  html.dark { color-scheme: dark; }
+  body { @apply bg-canvas text-ink antialiased transition-colors duration-300; }
+}
