@@ -68,7 +68,7 @@ const UploadDropzone = ({
         >
             <button
                 type="button"
-                className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 hover:scale-105 transition duration-300"
+                className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 hover:scale-105 transition duration-300 active:scale-95"
                 onClick={() => inputRef.current?.click()}
             >
                 <UploadCloud />

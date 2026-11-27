@@ -20,6 +20,7 @@ class CustomUser(AbstractUser):
     gender = models.CharField(choices=GenderChoice.choices, max_length=20)
     dob = models.DateField(null=True, blank=True)
     
+    
     auth_provider = models.CharField(choices=AuthProvider.choices, max_length=10)
     
     is_verified = models.BooleanField(default=False)
