@@ -1,52 +1,94 @@
 import { UploadCloud } from "lucide-react";
-import { useRef, useState, type ChangeEvent, type DragEvent, type InputEvent } from "react";
-import type { PreviewType, UploadDropZoneProps } from "../../types/File";
+import { useRef, useState, type ChangeEvent, type DragEvent} from "react";
+import type { PreviewType, SelectedFile, UploadDropZoneProps } from "../../types/File";
 
-const UploadDropzone = ({ setPreviews }: UploadDropZoneProps) => {
+const UploadDropzone = ({
+    setPreviews,
+    setFiles,
+}: UploadDropZoneProps) => {
     const [dragging, setDragging] = useState(false);
     const inputRef = useRef<HTMLInputElement>(null);
 
-    const renderPreviews = (selectedFiles: FileList | null): void => {
-        if(!selectedFiles?.length) return;
-        const newPreviews: PreviewType[] = Array.from(selectedFiles).map((file) => ({
-            name: file.name,
-            url: URL.createObjectURL(file),
-            mimeType: file.type,
-            size: file.size
-        }));
-        setPreviews((prev) => [...prev, ...newPreviews]);
-    }
+    const handleFilesSelected = (selectedFiles: File[]) => {
+        if (selectedFiles.length === 0) return;
 
-    const handleDrop = (e: DragEvent) => {
+        const newFiles: SelectedFile[] = selectedFiles.map((file) => ({
+            id: crypto.randomUUID(),
+            file,
+        }));
+
+        const newPreviews: PreviewType[] = newFiles.map(
+            ({ id, file }) => ({
+                id,
+                name: file.name,
+                url: URL.createObjectURL(file),
+                mimeType: file.type,
+                size: file.size,
+            })
+        );
+
+        setFiles((prev) => [...prev, ...newFiles]);
+        setPreviews((prev) => [...prev, ...newPreviews]);
+    };
+
+    const handleDrop = (e: DragEvent<HTMLDivElement>) => {
         e.preventDefault();
         setDragging(false);
-        const selectedFiles = e.dataTransfer.files;
-        renderPreviews(selectedFiles);
-    }
+
+        const selectedFiles = Array.from(e.dataTransfer.files);
+
+        handleFilesSelected(selectedFiles);
+    };
 
     const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
-        e.preventDefault();
-        const selectedFiles = e.target.files;
-        renderPreviews(selectedFiles);
-    }
+        const selectedFiles = Array.from(e.target.files ?? []);
+
+        handleFilesSelected(selectedFiles);
+
+        e.target.value = "";
+    };
+
     return (
         <div
-            className={`rounded-2xl bg-accent/10 flex flex-col gap-3 justify-center items-center border-2 border-dashed border-brand-cyan ${dragging && "border-brand-blue bg-accent/30"}`}
+            className={`rounded-2xl bg-accent/10 flex flex-col gap-3 justify-center items-center border-2 border-dashed border-brand-cyan p-6 transition ${
+                dragging
+                    ? "border-brand-blue bg-accent/30"
+                    : ""
+            }`}
             onDragOver={(e) => {
                 e.preventDefault();
                 setDragging(true);
             }}
-            onDragLeave={() => setDragging(false)}
+            onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                    setDragging(false);
+                }
+            }}
             onDrop={handleDrop}
         >
-            <span className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 hover:scale-105 transition duration-300" onClick={() => inputRef.current?.click()} >
+            <button
+                type="button"
+                className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 hover:scale-105 transition duration-300"
+                onClick={() => inputRef.current?.click()}
+            >
                 <UploadCloud />
-            </span>
+            </button>
+
             <p className="font-semibold">Upload Files</p>
 
-            <input ref={inputRef} type="file" hidden multiple onChange={handleChange} />
-        </div>
-    )
-}
+            <p className="text-xs text-ink-muted text-center">
+                Drag files here or click to browse
+            </p>
 
-export default UploadDropzone 
+            <input
+                ref={inputRef}
+                type="file"
+                hidden
+                multiple
+                onChange={handleChange}
+            />
+        </div>
+    );
+};
+
+export default UploadDropzone;

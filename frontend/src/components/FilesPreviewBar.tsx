@@ -7,11 +7,12 @@ import {
     FileText,
     FileSpreadsheet,
     Presentation,
-    Image as ImageIcon,
     Video,
+    X,
 } from "lucide-react";
+import { Button } from "./Button";
 
-const FilesPreviewBar = ({ previews }: FilesPreviewBarProps) => {
+const FilesPreviewBar = ({ previews, handleFileRemove, handleUpload }: FilesPreviewBarProps) => {
     if (!previews.length) return null;
 
     const getFileIcon = (filename: string) => {
@@ -55,10 +56,10 @@ const FilesPreviewBar = ({ previews }: FilesPreviewBarProps) => {
 
                     return (
                         <div
-                            key={file.url}
-                            className="flex min-w-0 flex-col gap-2 rounded-xl bg-accent/20 p-3"
+                            key={file.id}
+                            className="flex min-w-0 flex-col gap-2 rounded-xl bg-accent/20 p-3 relative"
                         >
-                            <div className="flex h-24 w-full items-center justify-center overflow-hidden rounded-lg">
+                            <div className="flex h-24 w-full items-center justify-center overflow-hidden rounded-lg group">
                                 {isImage ? (
                                     <img
                                         src={file.url}
@@ -76,6 +77,9 @@ const FilesPreviewBar = ({ previews }: FilesPreviewBarProps) => {
                                         className="opacity-70"
                                     />
                                 )}
+                                <div className="absolute right-1 top-1 bg-raised rounded-full p-0.5 sm:hidden sm:group-hover:flex hover:bg-red-500 transition-all duration-400" onClick={()=>handleFileRemove(file.id)}>
+                                    <X size={16}/>
+                                </div>
                             </div>
 
                             <div className="min-w-0">
@@ -96,6 +100,10 @@ const FilesPreviewBar = ({ previews }: FilesPreviewBarProps) => {
                         </div>
                     );
                 })}
+            </div>
+
+            <div className="mt-2 w-full place-items-end">
+                <Button onClick={handleUpload}>Upload</Button>
             </div>
         </div>
     );
