@@ -19,7 +19,7 @@ class CustomUser(AbstractUser):
     last_name = models.CharField(max_length=25)
     gender = models.CharField(choices=GenderChoice.choices, max_length=20)
     dob = models.DateField(null=True, blank=True)
-    
+    profile_picture_key = models.CharField(max_length=512, blank=True)
     
     auth_provider = models.CharField(choices=AuthProvider.choices, max_length=10)
     
