@@ -4,6 +4,7 @@ from users.serializers import (
     UserSerializer,
     UserRegisterSerializer,
     ProfilePictureUploadSerializer,
+    UserProfileUpdateSerializer,
 )
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -67,9 +68,14 @@ def csrf_view(request):
     return JsonResponse({"detail": "CSRF cookie set."})
 
 
-class UserDetailView(generics.RetrieveAPIView):
+class UserDetailView(generics.RetrieveUpdateAPIView):
     serializer_class = UserSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_serializer_class(self):
+        if self.request.method == "PATCH":
+            return UserProfileUpdateSerializer
+        return UserSerializer
 
     def get_object(self):
         return self.request.user
