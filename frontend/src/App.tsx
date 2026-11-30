@@ -5,6 +5,7 @@ import { AuthLayout } from "./components/Layouts/AuthLayout";
 import { Signup } from "./pages/Signup";
 import ProtectedLayout from "./components/Layouts/ProtectedLayout";
 import GuestLayout from "./components/Layouts/GuestLayout";
+import Profile from "./pages/Profile";
 const router = createBrowserRouter([
   {
     Component: ProtectedLayout,
@@ -13,7 +14,11 @@ const router = createBrowserRouter([
         {
           path: "/",
           Component: Home
-        }
+        },
+        {
+          path: "/profile",
+          Component: Profile
+        },
       ]
   },
   {

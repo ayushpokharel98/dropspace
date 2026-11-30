@@ -5,7 +5,9 @@ from .views import (
     LoginView,
     RefreshView,
     LogoutView,
-    UserDetailView
+    UserDetailView,
+    ProfilePictureView,
+    ProfilePictureUploadView,
 )
 
 urlpatterns = [
@@ -13,5 +15,17 @@ urlpatterns = [
     path("login/", LoginView.as_view(), name="login"),
     path("refresh/", RefreshView.as_view(), name="refresh"),
     path("logout/", LogoutView.as_view(), name="logout"),
-    path("me/", UserDetailView.as_view(), name="me")
+    path("me/", UserDetailView.as_view(), name="me"),
+
+    path(
+        "profile-picture/",
+        ProfilePictureUploadView.as_view(),
+        name="profile-picture-upload",
+    ),
+
+    path(
+        "profile-picture/<int:user_id>/",
+        ProfilePictureView.as_view(),
+        name="profile-picture",
+    ),
 ]

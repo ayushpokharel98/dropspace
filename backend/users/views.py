@@ -1,7 +1,9 @@
+import logging
 from rest_framework import generics, status
 from users.serializers import (
     UserSerializer,
     UserRegisterSerializer,
+    ProfilePictureUploadSerializer,
 )
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -17,6 +19,22 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework.response import Response
 from django.http import JsonResponse
+from rest_framework.parsers import MultiPartParser, FormParser
+from api.storage import (
+    generate_object_key,
+    upload_fileobj,
+    delete_object,
+    generate_download_url,
+    StorageError,
+)
+from django.contrib.auth import get_user_model
+from django.shortcuts import get_object_or_404
+from rest_framework.exceptions import NotFound
+from django.http import HttpResponseRedirect
+
+logger = logging.getLogger(__name__)
+
+User = get_user_model()
 
 SAMESITE = settings.JWT_COOKIE_SAMESITE
 HTTP_ONLY = settings.JWT_COOKIE_HTTP_ONLY
@@ -42,13 +60,11 @@ def set_refresh_cookie(response, token):
 
 def clear_refresh_cookie(response):
     response.delete_cookie(key=REFRESH, path=REFRESH_COOKIE_PATH, samesite=SAMESITE)
-    
+
 
 @ensure_csrf_cookie
 def csrf_view(request):
-    return JsonResponse({
-        "detail": "CSRF cookie set."
-    })
+    return JsonResponse({"detail": "CSRF cookie set."})
 
 
 class UserDetailView(generics.RetrieveAPIView):
@@ -65,6 +81,7 @@ class RegisterView(generics.CreateAPIView):
 
 
 class LoginView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     @method_decorator(csrf_protect)
@@ -95,50 +112,130 @@ class RefreshView(APIView):
 
         if not refresh_token:
             return Response(
-                {"detail", "Refresh token missing"}, status=status.HTTP_401_UNAUTHORIZED
+                {"detail": "Refresh token missing"}, status=status.HTTP_401_UNAUTHORIZED
             )
-            
-        serializer = TokenRefreshSerializer(
-            data = {"refresh": refresh_token}
-        )
-        
+
+        serializer = TokenRefreshSerializer(data={"refresh": refresh_token})
+
         serializer.is_valid(raise_exception=True)
-        
+
         tokens = serializer.validated_data
-        
+
         access_token = tokens["access"]
-        
-        response = Response({
-            "access": access_token
-        })
-        
+
+        response = Response({"access": access_token})
+
         new_refresh_token = tokens.get("refresh")
-        
+
         if new_refresh_token:
             set_refresh_cookie(response, new_refresh_token)
 
         return response
-    
+
+
 class LogoutView(APIView):
     permission_classes = [AllowAny]
-    
+
     @method_decorator(csrf_protect)
     def post(self, request):
         refresh_token = request.COOKIES.get(REFRESH)
-        
+
         if refresh_token:
             try:
                 token = RefreshToken(refresh_token)
                 token.blacklist()
-            
+
             except TokenError:
                 pass
-        
+
         response = Response(
             {"detail": "Successfully logged out."},
             status=status.HTTP_200_OK,
         )
-        
+
         clear_refresh_cookie(response)
-        
+
         return response
+
+
+class ProfilePictureUploadView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def patch(self, request):
+        serializer = ProfilePictureUploadSerializer(data=request.data)
+
+        serializer.is_valid(raise_exception=True)
+
+        image = serializer.validated_data["profile_picture"]
+
+        extensions = {
+            "image/jpeg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+        }
+        extension = extensions[image.content_type]
+
+        new_key = generate_object_key(
+            prefix=(f"users/{request.user.pk}/profile-pictures"), extension=extension
+        )
+
+        old_key = request.user.profile_picture_key
+
+        try:
+            upload_fileobj(
+                image,
+                object_key=new_key,
+                content_type=image.content_type,
+                cache_control="private, max-age=300",
+            )
+        except StorageError:
+            logger.exception("Profile Picture upload failed.")
+            return Response(
+                {"detail": "Could not upload profile_picture"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        request.user.profile_picture_key = new_key
+
+        try:
+            request.user.save(update_fields=["profile_picture_key"])
+        except Exception:
+            logger.exception("Failed to update profile picture in database")
+
+            try:
+                delete_object(new_key)
+            except StorageError:
+                logger.exception("Failed to clean up uploaded profile picture")
+
+            raise
+        if old_key:
+            try:
+                delete_object(old_key)
+            except StorageError:
+                logger.exception("Failed to delete old profile picture.")
+
+        return Response(
+            UserSerializer(
+                request.user,
+                context={"request": request},
+            ).data,
+            status=status.HTTP_200_OK,
+        )
+
+
+class ProfilePictureView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, user_id):
+        user = get_object_or_404(User, pk=user_id)
+
+        if not user.profile_picture_key:
+            raise NotFound("Profile picture not found!")
+
+        url = generate_download_url(
+            user.profile_picture_key,
+            expires_in=300,
+        )
+
+        return HttpResponseRedirect(url)
