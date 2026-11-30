@@ -24,10 +24,17 @@ class UserProfileUpdateSerializer(serializers.ModelSerializer):
     email = serializers.EmailField(validators=[UniqueValidator(queryset=User.objects.all())])
     gender = serializers.ChoiceField(choices=User.GenderChoice.choices, allow_blank=True, required=False)
     dob = serializers.DateField(allow_null=True, required=False)
+    profile_picture = serializers.SerializerMethodField()
     class Meta:
         model = User
-        fields = ["username", "email", "first_name", "last_name", "gender", "dob"]
+        fields = ["username", "email", "first_name", "last_name", "full_name", "gender", "dob", "last_login", "date_joined", "is_verified", "profile_picture"]
+        read_only_fields = ["full_name", "last_login", "date_joined", "is_verified", "profile_picture"]
         extra_kwargs = {"first_name": {"max_length": 25}, "last_name": {"max_length": 25}}
+    def get_profile_picture(self, obj):
+        if not obj.profile_picture_key: return None
+        request = self.context.get("request")
+        path = reverse("profile-picture", kwargs={"user_id": obj.pk})
+        return request.build_absolute_uri(path) if request else path
 
 class UserRegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, validators=[validate_password])
