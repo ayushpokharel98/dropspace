@@ -5,6 +5,7 @@ from users.serializers import (
     UserRegisterSerializer,
     ProfilePictureUploadSerializer,
     UserProfileUpdateSerializer,
+    VerifyEmailSerializer,
 )
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -32,6 +33,7 @@ from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound
 from django.http import HttpResponseRedirect
+from users.services.action_token_service import ActionTokenService
 
 logger = logging.getLogger(__name__)
 
@@ -245,3 +247,25 @@ class ProfilePictureView(APIView):
         )
 
         return HttpResponseRedirect(url)
+
+
+class VerifyEmailView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    
+    def post(self, request):
+        serializer = VerifyEmailSerializer(data = request.data)
+        serializer.is_valid(raise_exception=True)
+        
+        token = serializer.validated_data["token"]
+        
+        verified = ActionTokenService.verify_email(token)
+        
+        if not verified:
+            return Response({
+                "detail": "This verification link is invalid or has expired!"
+            }, status=status.HTTP_400_BAD_REQUEST)
+        
+        return Response({
+            "detail": "You email has been verified successfully."
+        }, status=status.HTTP_200_OK)

@@ -1,0 +1,12 @@
+
+Hello {{ user.first_name }},
+
+Welcome to DropSpace!
+
+Please verify your email address by opening the link below:
+
+{{ verification_url }}
+
+This link expires in 24 hours.
+
+If you did not create a DropSpace account, you can safely ignore this email.

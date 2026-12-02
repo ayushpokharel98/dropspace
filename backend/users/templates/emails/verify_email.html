@@ -1,0 +1,28 @@
+
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <title>Verify your DropSpace email</title>
+</head>
+<body>
+    <h2>Welcome to DropSpace, {{ user.first_name }}!</h2>
+
+    <p>
+        Please verify your email address to activate your account.
+    </p>
+
+    <p>
+        <a href="{{ verification_url }}">
+            Verify my email address
+        </a>
+    </p>
+
+    <p>This link expires in 24 hours.</p>
+
+    <p>
+        If you did not create a DropSpace account,
+        you can safely ignore this email.
+    </p>
+</body>
+</html>
