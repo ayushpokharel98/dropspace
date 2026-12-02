@@ -114,9 +114,37 @@ class ProfilePictureUploadSerializer(serializers.Serializer):
             )
         return image
 
+
 class VerifyEmailSerializer(serializers.Serializer):
-    token = serializers.CharField(write_only = True, trim_whitespace=True, max_length = 512)
-    
+    token = serializers.CharField(write_only=True, trim_whitespace=True, max_length=512)
+
+
 class ResendVerificationSerializer(serializers.Serializer):
     email = serializers.EmailField()
+
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class PasswordRequestConfirmSerializer(serializers.Serializer):
+    token = serializers.CharField(max_length=512)
+
+    new_password = serializers.CharField(
+        write_only=True, validators=[validate_password]
+    )
     
+
+class EmailChangeRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    
+    def validate_email(self, value):
+        if(User.objects.filter(email=value).exists()):
+            raise serializers.ValidationError(
+                "This email is already in use."
+            )
+        
+        return value
+    
+class EmailChangeConfirmSerializer(serializers.Serializer):
+    token = serializers.CharField(max_length=512)

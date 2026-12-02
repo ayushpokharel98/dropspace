@@ -1,11 +1,17 @@
 import logging
 from rest_framework import generics, status
+from users.models import ActionToken
 from users.serializers import (
     UserSerializer,
     UserRegisterSerializer,
     ProfilePictureUploadSerializer,
     UserProfileUpdateSerializer,
     VerifyEmailSerializer,
+    ResendVerificationSerializer,
+    PasswordRequestConfirmSerializer,
+    PasswordResetRequestSerializer,
+    EmailChangeConfirmSerializer,
+    EmailChangeRequestSerializer,
 )
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -34,6 +40,7 @@ from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound
 from django.http import HttpResponseRedirect
 from users.services.action_token_service import ActionTokenService
+from users.throttles import ResendVerificationThrottle
 
 logger = logging.getLogger(__name__)
 
@@ -252,20 +259,167 @@ class ProfilePictureView(APIView):
 class VerifyEmailView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
-    
+
     def post(self, request):
-        serializer = VerifyEmailSerializer(data = request.data)
+        serializer = VerifyEmailSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        
+
         token = serializer.validated_data["token"]
-        
+
         verified = ActionTokenService.verify_email(token)
-        
+
         if not verified:
-            return Response({
-                "detail": "This verification link is invalid or has expired!"
-            }, status=status.HTTP_400_BAD_REQUEST)
-        
-        return Response({
-            "detail": "You email has been verified successfully."
-        }, status=status.HTTP_200_OK)
+            return Response(
+                {"detail": "This verification link is invalid or has expired!"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {"detail": "You email has been verified successfully."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ResendVerificationView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ResendVerificationThrottle]
+
+    def post(self, request):
+        serializer = ResendVerificationSerializer(data=request.data)
+
+        serializer.is_valid(raise_exception=True)
+
+        email = serializer.validated_data["email"]
+
+        user = User.objects.filter(
+            email=email,
+            is_verified=False,
+        ).first()
+
+        if user:
+            ActionTokenService.create_token(
+                user=user,
+                purpose=ActionToken.Purpose.EMAIL_VERIFICATION,
+                target_email=user.email,
+            )
+
+        return Response(
+            {
+                "detail": "If an unverified account exists for this email, a verification email will be sent!"
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetRequestView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializers = PasswordResetRequestSerializer(data=request.data)
+        serializers.is_valid(raise_exception=True)
+
+        email = serializers.validated_data["email"]
+
+        user = User.objects.filter(
+            email=email,
+            is_verified=True,
+            auth_provider=User.AuthProvider.EMAIL,
+        ).first()
+
+        if user:
+            ActionTokenService.create_token(
+                user=user,
+                purpose=ActionToken.Purpose.PASSWORD_RESET,
+                target_email=user.email,
+                expires_in=timedelta(minutes=5),
+            )
+
+        return Response(
+            {
+                "detail": "If an account with this email exists, a password reset link will be sent!"
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetConfirmView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = PasswordRequestConfirmSerializer(data=request.data)
+
+        serializer.is_valid(raise_exception=True)
+
+        success = ActionTokenService.reset_password(
+            raw_token=serializer.validated_data["token"],
+            new_password=serializer.validated_data["new_password"],
+        )
+
+        if not success:
+            return Response(
+                {"detail": "The password reset link is invalid or has expired"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {"detail": "Your password has been reset."}, status=status.HTTP_200_OK
+        )
+
+
+class EmailChangeRequestView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        serializer = EmailChangeRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        new_email = serializer.validated_data["new_email"]
+
+        if new_email.lower() == request.user.email.lower():
+            return Response(
+                {"detail": "This is already your current email."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        ActionTokenService.create_token(
+            user=request.user,
+            purpose=ActionToken.Purpose.EMAIL_CHANGE,
+            target_email=new_email,
+            expires_in=timedelta(hours=1),
+        )
+
+        return Response(
+            {
+                "detail": (
+                    "A confirmation link has been sent " "to your new email address."
+                )
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class EmailChangeConfirmView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = EmailChangeConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        success = ActionTokenService.confirm_email_change(
+            serializer.validated_data["token"]
+        )
+
+        if not success:
+            return Response(
+                {"detail": "This email-change link is invalid or has expired."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {"detail": "Your email address has been updated."},
+            status=status.HTTP_200_OK,
+        )
