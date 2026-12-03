@@ -40,7 +40,12 @@ from django.shortcuts import get_object_or_404
 from rest_framework.exceptions import NotFound
 from django.http import HttpResponseRedirect
 from users.services.action_token_service import ActionTokenService
-from users.throttles import ResendVerificationThrottle
+from users.throttles import (
+    ResendVerificationThrottle,
+    EmailChangeThrottle,
+    PasswordResetThrottle
+)
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +59,7 @@ REFRESH = settings.JWT_COOKIE_REFRESH
 REFRESH_COOKIE_PATH = "/api/auth/"
 
 REFRESH_COOKIE_MAX_AGE = int(timedelta(days=7).total_seconds())
+EMAIL_CHANGE_COOLDOWN = timedelta(days=90)
 
 
 def set_refresh_cookie(response, token):
@@ -315,6 +321,7 @@ class ResendVerificationView(APIView):
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
+    throttle_classes = [PasswordResetThrottle]
 
     def post(self, request):
         serializers = PasswordResetRequestSerializer(data=request.data)
@@ -371,8 +378,22 @@ class PasswordResetConfirmView(APIView):
 
 class EmailChangeRequestView(APIView):
     permission_classes = [IsAuthenticated]
+    throttle_classes = [EmailChangeThrottle]
 
     def post(self, request):
+        last_change = request.user.last_email_change_at
+        if last_change:
+            allowed_at = last_change + EMAIL_CHANGE_COOLDOWN
+
+            if timezone.now() < allowed_at:
+                return Response(
+                    {
+                        "detail": "You can change your email again after your cooldown expires!",
+                        "allowed_at": allowed_at,
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
         serializer = EmailChangeRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -394,7 +415,7 @@ class EmailChangeRequestView(APIView):
         return Response(
             {
                 "detail": (
-                    "A confirmation link has been sent " "to your new email address."
+                    "A confirmation link has been sent to your new email address."
                 )
             },
             status=status.HTTP_200_OK,

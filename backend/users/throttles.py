@@ -6,5 +6,5 @@ class ResendVerificationThrottle(AnonRateThrottle):
 class PasswordResetThrottle(AnonRateThrottle):
     scope = "password_reset"
     
-class EmailChange(AnonRateThrottle):
+class EmailChangeThrottle(AnonRateThrottle):
     scope = "email_change"

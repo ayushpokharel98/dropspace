@@ -203,8 +203,8 @@ REST_FRAMEWORK = {
     ],
     "DEFAULT_THROTTLE_RATES": {
         "resend_verification": "3/hour",
-        "password_reset": "2/day",
-        "email_change": "1/day"
+        "password_reset": "5/hour",
+        "email_change": "5/day",
     },
 }
 
@@ -216,3 +216,13 @@ EMAIL_HOST_USER = os.environ["EMAIL"]
 EMAIL_HOST_PASSWORD = os.environ["PASSWORD"]
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 FRONTEND_URL = os.environ["FRONTEND_URL"]
+
+CACHES = {
+    "default": {
+        "BACKEND": (
+            "django.core.cache.backends.redis.RedisCache"
+        ),
+        "LOCATION": "redis://redis:6379/2",
+        "TIMEOUT": 300,
+    },
+}

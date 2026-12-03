@@ -5,6 +5,7 @@ from django.utils import timezone
 
 from users.models import ActionToken
 from users.utils.action_tokens import generate_action_token
+from rest_framework.exceptions import Throttled
 
 User = get_user_model()
 
@@ -25,6 +26,18 @@ class ActionTokenService:
                 pk=user.pk
             )
             
+            if purpose == ActionToken.Purpose.EMAIL_CHANGE:
+                last_change = locked_user.last_email_change_at
+                if last_change:
+                    allowed_at = last_change + timedelta(days=90)
+
+                    if timezone.now() < allowed_at:
+                        raise Throttled(
+                            detail={
+                                "detail": "You can change your email after your cooldown expires.",
+                                "allowed_at": allowed_at,
+                            }
+                        )            
             ActionToken.objects.filter(
                 user = locked_user,
                 purpose = purpose,
@@ -186,7 +199,8 @@ class ActionTokenService:
                 return False
 
             user.email = token.target_email
-            user.save(update_fields=["email"])
+            user.last_email_change_at = timezone.now()
+            user.save(update_fields=["email", "last_email_change_at"])
 
             token.used_at = timezone.now()
             token.save(update_fields=["used_at"])

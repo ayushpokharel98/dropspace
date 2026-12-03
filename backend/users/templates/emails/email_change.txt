@@ -1,0 +1,12 @@
+
+Hello {{ user.first_name }},
+
+Welcome to DropSpace!
+
+Please verify your password by opening the link below:
+
+{{ verification_url }}
+
+This link expires in 1 hour.
+
+If you did not request a email change, you can safely ignore this email.
