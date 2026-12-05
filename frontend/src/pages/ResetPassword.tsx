@@ -37,6 +37,7 @@ const ResetPassword = () => {
   const onSubmit = async (values: ResetPasswordValues) => {
     try {
       const response = await confirmResetPassword(values);
+      navigate("/login", {replace: true, state:{"detail":response.detail}});
     } catch (err:unknown) {
         if(isAxiosError(err)){
             console.log(err.response?.data);

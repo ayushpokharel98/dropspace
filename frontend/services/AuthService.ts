@@ -1,4 +1,3 @@
-import { AwardIcon } from "lucide-react";
 import { apiFetch, publicApiFetch, setAccessToken } from "../services/api";
 import type {
     ForgotPasswordValues,

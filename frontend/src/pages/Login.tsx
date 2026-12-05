@@ -14,11 +14,12 @@ import { TextField } from "../components/TextField";
 import type {LoginFormValues} from "../../types/Auth"
 import { useAuth } from "../contexts/AuthContext";
 import { useEffect } from "react";
+import { useToast } from "../contexts/ToastContext";
 
 export const Login = () => {
   const navigate = useNavigate();
   const location = useLocation();
-
+  const {success} = useToast();
   const {login} = useAuth();
   const {
     register,
@@ -29,7 +30,10 @@ export const Login = () => {
 
   useEffect(()=>{
     if(location.state){
-      alert(location.state.detail)
+      success(location.state.detail);      
+    }
+    return ()=> {
+      location.state = "";
     }
   }, [location.state])
 
