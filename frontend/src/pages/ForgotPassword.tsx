@@ -5,10 +5,8 @@ import { FormError } from "../components/auth/FormError";
 import { Mail } from "lucide-react";
 import { TextField } from "../components/TextField";
 import { Button } from "../components/Button";
-
-interface ForgotPasswordValues {
-  email: string;
-}
+import { requestResetPassword } from "../../services/AuthService";
+import type { ForgotPasswordValues } from "../../types/Auth";
 
 const ForgotPassword = () => {
   const navigate = useNavigate();
@@ -21,9 +19,10 @@ const ForgotPassword = () => {
 
   const onSubmit = async(email:ForgotPasswordValues) => {
     try{
-        
+        const response = await requestResetPassword(email);
+        navigate("/login", { replace: true, state:{"detail":response.detail} });
     }catch{
-
+        setError("root", {"message": "We can't send the verification links right now, please try again later!"})
     }
   };
   return (

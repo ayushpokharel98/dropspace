@@ -5,7 +5,7 @@ Welcome to DropSpace!
 
 Please verify your email address by opening the link below:
 
-{{ verification_url }}
+{{ action_url }}
 
 This link expires in 24 hours.
 

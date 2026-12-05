@@ -1,10 +1,14 @@
+import { AwardIcon } from "lucide-react";
 import { apiFetch, publicApiFetch, setAccessToken } from "../services/api";
 import type {
+    ForgotPasswordValues,
   LoginFormValues,
   ProfileUpdatePayload,
+  ResetPasswordValues,
   TokenResponse,
   UserDetail,
 } from "../types/Auth";
+import type {OnlyDetailAPI} from "../types/Normal"
 
 export async function loginUser(credentials: LoginFormValues): Promise<void> {
   const data = await publicApiFetch<TokenResponse>("/auth/login/", {
@@ -36,4 +40,18 @@ export async function uploadProfilePicture(file: File): Promise<UserDetail> {
     data: formData,
     headers: { "Content-Type": "multipart/form-data" },
   });
+}
+
+export async function requestResetPassword(values: ForgotPasswordValues) {
+  return publicApiFetch<OnlyDetailAPI>("/auth/password-reset/", {
+    method: "POST",
+    data: values
+  });  
+}
+
+export async function confirmResetPassword(values: ResetPasswordValues) {
+  return publicApiFetch<OnlyDetailAPI>("/auth/password-reset/confirm/", {
+    method: "POST",
+    data: values
+  })
 }

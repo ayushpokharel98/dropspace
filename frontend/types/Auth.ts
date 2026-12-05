@@ -17,3 +17,13 @@ export interface UserDetail {
 export interface ProfileUpdatePayload {
   username: string; email: string; first_name: string; last_name: string; gender: string; dob: string | null;
 }
+
+export interface ForgotPasswordValues {
+  email: string;
+}
+
+export interface ResetPasswordValues {
+  token: string | null,
+  new_password: string,
+}
+

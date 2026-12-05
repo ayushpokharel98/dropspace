@@ -321,7 +321,7 @@ class ResendVerificationView(APIView):
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
-    throttle_classes = [PasswordResetThrottle]
+    # throttle_classes = [PasswordResetThrottle]
 
     def post(self, request):
         serializers = PasswordResetRequestSerializer(data=request.data)
@@ -342,7 +342,6 @@ class PasswordResetRequestView(APIView):
                 target_email=user.email,
                 expires_in=timedelta(minutes=5),
             )
-
         return Response(
             {
                 "detail": "If an account with this email exists, a password reset link will be sent!"

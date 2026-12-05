@@ -11,9 +11,9 @@ class EmailService:
         raw_token: str,
         target_email: str,
     ):
-        verification_url = f"{settings.FRONTEND_URL}/verify-email#token={raw_token}"
+        action_url = f"{settings.FRONTEND_URL}/verify-email#token={raw_token}"
 
-        context = {"user": user, "verification_url": verification_url}
+        context = {"user": user, "verification_url": action_url}
 
         EmailService._send_action_email(
             subject="Verify your DropSpace email address",
@@ -24,9 +24,10 @@ class EmailService:
 
     @staticmethod
     def send_password_reset_email(user, raw_token: str, target_email: str):
-        reset_url = f"{settings.FRONTEND_URL}/reset-password#token=${raw_token}"
-
+        print("Function called")
+        reset_url = f"{settings.FRONTEND_URL}/reset-password#token={raw_token}"
         context = {"user": user, "action_url": reset_url}
+        print(context)
 
         EmailService._send_action_email(
             subject="Reset your DropSpace password",
@@ -34,6 +35,7 @@ class EmailService:
             context=context,
             target_email=target_email,
         )
+        print("Email sent")
 
     @staticmethod
     def send_email_change_email(user, raw_token, target_email):

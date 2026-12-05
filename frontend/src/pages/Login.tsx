@@ -1,5 +1,5 @@
 import { useForm } from "react-hook-form";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import { Mail } from "lucide-react";
 
 import { AuthHeader } from "../components/auth/AuthHeader";
@@ -13,9 +13,12 @@ import { PasswordField } from "../components/PasswordField";
 import { TextField } from "../components/TextField";
 import type {LoginFormValues} from "../../types/Auth"
 import { useAuth } from "../contexts/AuthContext";
+import { useEffect } from "react";
 
 export const Login = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+
   const {login} = useAuth();
   const {
     register,
@@ -23,6 +26,12 @@ export const Login = () => {
     setError,
     formState: { errors, isSubmitting },
   } = useForm<LoginFormValues>({ defaultValues: { email: "", password: "", remember: true } });
+
+  useEffect(()=>{
+    if(location.state){
+      alert(location.state.detail)
+    }
+  }, [location.state])
 
   const onSubmit = async (values: LoginFormValues) => {
     try {

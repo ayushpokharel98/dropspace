@@ -7,6 +7,7 @@ import ProtectedLayout from "./components/Layouts/ProtectedLayout";
 import GuestLayout from "./components/Layouts/GuestLayout";
 import Profile from "./pages/Profile";
 import ForgotPassword from "./pages/ForgotPassword";
+import ResetPassword from "./pages/ResetPassword";
 const router = createBrowserRouter([
   {
     Component: ProtectedLayout,
@@ -30,7 +31,8 @@ const router = createBrowserRouter([
         children: [
           { path: "/login", Component: Login },
           { path: "/signup", Component: Signup },
-          {path:"/forgot-password", Component: ForgotPassword}
+          {path:"/forgot-password", Component: ForgotPassword},
+          {path:"/reset-password", Component: ResetPassword},
         ]
       }
     ]
