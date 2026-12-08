@@ -46,6 +46,8 @@ from users.throttles import (
     PasswordResetThrottle
 )
 from django.utils import timezone
+from rest_framework.exceptions import Throttled
+from humanize import precisedelta
 
 logger = logging.getLogger(__name__)
 
@@ -321,7 +323,7 @@ class ResendVerificationView(APIView):
 class PasswordResetRequestView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
-    # throttle_classes = [PasswordResetThrottle]
+    throttle_classes = [PasswordResetThrottle]
 
     def post(self, request):
         serializers = PasswordResetRequestSerializer(data=request.data)
@@ -347,6 +349,11 @@ class PasswordResetRequestView(APIView):
                 "detail": "If an account with this email exists, a password reset link will be sent!"
             },
             status=status.HTTP_200_OK,
+        )
+        
+    def throttled(self, request, wait):
+        raise Throttled(
+            detail= f"Too many reset requests. Please try again after {precisedelta(timedelta(seconds=wait), format="%d")}!",
         )
 
 

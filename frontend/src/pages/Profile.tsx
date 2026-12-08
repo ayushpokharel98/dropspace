@@ -11,6 +11,7 @@ import {
   ChevronLeft,
   Cloud,
   ImagePlus,
+  Loader,
   Loader2,
   Mail,
   Save,
@@ -18,14 +19,18 @@ import {
   UserRound,
   XCircle,
 } from "lucide-react";
-import { Link } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 import Navbar from "../components/Navbar";
 import { useAuth } from "../contexts/AuthContext";
 import {
   updateCurrentUser,
   uploadProfilePicture,
+  sendVerificationMail as APISendVerification,
 } from "../../services/AuthService";
-import type { UserDetail } from "../../types/Auth";
+import type { EmailValues, UserDetail } from "../../types/Auth";
+import { useToast } from "../contexts/ToastContext";
+import type { ToastType } from "../../types/Toast";
+import type { LocationStateType } from "../../types/Normal";
 
 type ProfileForm = Pick<
   UserDetail,
@@ -36,6 +41,7 @@ const dateLabel = (date?: string | null) =>
 
 export default function Profile() {
   const { user, updateUser } = useAuth();
+  const { success, error: showError } = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
   const [form, setForm] = useState<ProfileForm>({
     username: "",
@@ -46,11 +52,16 @@ export default function Profile() {
     dob: null,
   });
   const [busy, setBusy] = useState(false);
+  const [isVerificationSubmitting, setIsVerificationSubmitting] =
+    useState(false);
   const [uploading, setUploading] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
   const [imageVersion, setImageVersion] = useState(Date.now());
+  const location = useLocation();
+  const {show} = useToast();
+  const navigate = useNavigate();
 
   useEffect(() => {
     if (user)
@@ -70,6 +81,28 @@ export default function Profile() {
     [preview],
   );
 
+  useEffect(() => {
+    const state = location.state as LocationStateType | null;
+
+    if (!state) return;
+
+    const toastEntry = Object.entries(state).find(
+      ([key, value]) =>
+        ["success", "error"].includes(key) && typeof value === "string",
+    );
+
+    if (!toastEntry) return;
+
+    const [type, message] = toastEntry;
+
+    show(type as ToastType, message);
+
+    navigate(location.pathname + location.search, {
+      replace: true,
+      state: null,
+    });
+  }, [location.state, location.pathname, location.search, navigate, show]);
+
   function field<K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) {
     setForm((current) => ({ ...current, [key]: value }));
     setMessage("");
@@ -77,6 +110,10 @@ export default function Profile() {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!user?.is_verified) {
+      showError("Please verify your email first!");
+      return;
+    }
     setBusy(true);
     setMessage("");
     try {
@@ -150,6 +187,20 @@ export default function Profile() {
     (user?.profile_picture
       ? `${user.profile_picture}?v=${imageVersion}`
       : null);
+
+  const sendVerificationMail = async () => {
+    try {
+      setIsVerificationSubmitting(true);
+      await APISendVerification({ email: user?.email as string });
+      success("Verification link has been sent to your email!");
+    } catch {
+      showError(
+        "We can't send verification links right now, please try again later!",
+      );
+    } finally {
+      setIsVerificationSubmitting(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -236,6 +287,17 @@ export default function Profile() {
                   {user?.is_verified ? "Verified" : "Unverified"}
                 </span>
               </div>
+              {!user?.is_verified && (
+                <div
+                  className="text-emerald-500 underline font-semibold text-xs text-right w-full hover:cursor-pointer flex justify-end items-center"
+                  onClick={sendVerificationMail}
+                >
+                  {!isVerificationSubmitting && <p>Verify your email</p>}
+                  {isVerificationSubmitting && (
+                    <Loader className="animate-spin" />
+                  )}
+                </div>
+              )}
               <div className="mt-3 flex justify-between gap-3 text-sm">
                 <span className="text-ink-muted">Member since</span>
                 <span>{dateLabel(user?.date_joined)}</span>

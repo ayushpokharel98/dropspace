@@ -1,13 +1,14 @@
 import { apiFetch, publicApiFetch, setAccessToken } from "../services/api";
 import type {
-    ForgotPasswordValues,
+    ConfirmResetPasswordPayload,
+    EmailValues,
   LoginFormValues,
   ProfileUpdatePayload,
   ResetPasswordValues,
   TokenResponse,
   UserDetail,
 } from "../types/Auth";
-import type {OnlyDetailAPI} from "../types/Normal"
+import type {EmailVerificationAPI, OnlyDetailAPI} from "../types/Normal"
 
 export async function loginUser(credentials: LoginFormValues): Promise<void> {
   const data = await publicApiFetch<TokenResponse>("/auth/login/", {
@@ -41,16 +42,30 @@ export async function uploadProfilePicture(file: File): Promise<UserDetail> {
   });
 }
 
-export async function requestResetPassword(values: ForgotPasswordValues) {
+export async function requestResetPassword(values: EmailValues) {
   return publicApiFetch<OnlyDetailAPI>("/auth/password-reset/", {
     method: "POST",
     data: values
   });  
 }
 
-export async function confirmResetPassword(values: ResetPasswordValues) {
+export async function confirmResetPassword(values: ConfirmResetPasswordPayload) {
   return publicApiFetch<OnlyDetailAPI>("/auth/password-reset/confirm/", {
     method: "POST",
     data: values
   })
+}
+
+export async function sendVerificationMail(values: EmailValues){
+  return publicApiFetch<EmailVerificationAPI>("/auth/resend-verification/", {
+    method: "POST",
+    data: values
+  })
+}
+
+export async function confirmMailVerification(token: string){
+  return publicApiFetch<OnlyDetailAPI>("/auth/verify-email/", {
+    method: "POST",
+    data: {token}
+  });
 }

@@ -13,7 +13,7 @@ class EmailService:
     ):
         action_url = f"{settings.FRONTEND_URL}/verify-email#token={raw_token}"
 
-        context = {"user": user, "verification_url": action_url}
+        context = {"user": user, "action_url": action_url}
 
         EmailService._send_action_email(
             subject="Verify your DropSpace email address",
@@ -35,7 +35,6 @@ class EmailService:
             context=context,
             target_email=target_email,
         )
-        print("Email sent")
 
     @staticmethod
     def send_email_change_email(user, raw_token, target_email):

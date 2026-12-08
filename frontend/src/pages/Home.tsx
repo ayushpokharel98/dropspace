@@ -10,10 +10,7 @@ import NewFolder from "../components/NewFolder";
 import ShareLink from "../components/ShareLink";
 import FilesPreviewBar from "../components/FilesPreviewBar";
 
-import type {
-  PreviewType,
-  SelectedFile,
-} from "../../types/File";
+import type { PreviewType, SelectedFile } from "../../types/File";
 
 const Home = () => {
   const { user } = useAuth();
@@ -33,17 +30,11 @@ const Home = () => {
   }, []);
 
   const handleFileRemove = (id: string): void => {
-    const previewToRemove = previews.find(
-      (preview) => preview.id === id
-    );
+    const previewToRemove = previews.find((preview) => preview.id === id);
 
     if (!previewToRemove) return;
-    setPreviews((prev) =>
-      prev.filter((preview) => preview.id !== id)
-    );
-    setFiles((prev) =>
-      prev.filter((selectedFile) => selectedFile.id !== id)
-    );
+    setPreviews((prev) => prev.filter((preview) => preview.id !== id));
+    setFiles((prev) => prev.filter((selectedFile) => selectedFile.id !== id));
     URL.revokeObjectURL(previewToRemove.url);
   };
 
@@ -55,43 +46,28 @@ const Home = () => {
   };
 
   return (
-    <div className="w-full max-h-screen">
-      <Navbar />
+    <div className="flex flex-col gap-4 flex-1 overflow-y-auto">
+      <WelcomeBanner name={user?.first_name} />
 
-      <div className="w-full flex flex-col sm:flex-row-reverse max-h-[calc(100vh-4rem)]">
-        <div className="flex flex-col gap-4 flex-1 overflow-y-auto">
-          <WelcomeBanner name={user?.first_name} />
+      <div className="grid grid-cols-3 gap-3 px-4">
+        <UploadDropzone setPreviews={setPreviews} setFiles={setFiles} />
 
-          <div className="grid grid-cols-3 gap-3 px-4">
-            <UploadDropzone
-              setPreviews={setPreviews}
-              setFiles={setFiles}
-            />
+        <NewFolder />
+        <ShareLink />
+      </div>
 
-            <NewFolder />
-            <ShareLink />
-          </div>
-
-          {
-            (previews.length > 0) && (
-              <div className="p-4">
-                <FilesPreviewBar
-                  previews={previews}
-                  handleFileRemove={handleFileRemove}
-                  handleUpload={handleUpload}
-                />
-              </div>
-            )
-
-          }
-
-
-          <div className="px-4">
-            <p className="font-semibold text-xl">My Files</p>
-          </div>
+      {previews.length > 0 && (
+        <div className="p-4">
+          <FilesPreviewBar
+            previews={previews}
+            handleFileRemove={handleFileRemove}
+            handleUpload={handleUpload}
+          />
         </div>
+      )}
 
-        <Sidebar />
+      <div className="px-4">
+        <p className="font-semibold text-xl">My Files</p>
       </div>
     </div>
   );

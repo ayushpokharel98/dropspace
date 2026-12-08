@@ -90,4 +90,4 @@ class ActionToken(models.Model):
         )
 
     def __str__(self):
-        return f"{self.uesr.email} - {self.purpose}"
+        return f"{self.user.email} - {self.purpose}"

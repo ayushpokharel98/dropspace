@@ -1,28 +1,35 @@
 import { useEffect, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router";
+import { isAxiosError } from "axios";
+import { useForm } from "react-hook-form";
 import { AuthHeader } from "../components/auth/AuthHeader";
 import { FormError } from "../components/auth/FormError";
-import { useForm } from "react-hook-form";
-import type { ResetPasswordValues } from "../../types/Auth";
 import { PasswordField } from "../components/PasswordField";
 import { PasswordStrength } from "../components/auth/PasswordStrength";
 import { Button } from "../components/Button";
+import type { ResetPasswordValues } from "../../types/Auth";
 import { confirmResetPassword } from "../../services/AuthService";
-import { isAxiosError } from "axios";
 
 const ResetPassword = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const [token, setToken] = useState<string | null>(null);
+
+  const [token, setToken] = useState<string>("");
+
   useEffect(() => {
     const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+
     const extractedToken = hashParams.get("token");
 
     if (extractedToken) {
       setToken(extractedToken);
-      navigate(location.pathname, { replace: true });
+
+      navigate(location.pathname + location.search, {
+        replace: true,
+      });
     }
-  }, [location, navigate]);
+  }, [location.hash, location.pathname, location.search, navigate]);
+
   const {
     handleSubmit,
     register,
@@ -30,31 +37,86 @@ const ResetPassword = () => {
     watch,
     formState: { errors, isSubmitting },
   } = useForm<ResetPasswordValues>({
-    defaultValues: { token: token, new_password: "" },
+    defaultValues: {
+      new_password: "",
+    },
   });
+
   const new_password = watch("new_password");
 
   const onSubmit = async (values: ResetPasswordValues) => {
+    if (!token) {
+      setError("root", {
+        message: "Your password reset link is invalid or has expired.",
+      });
+      return;
+    }
+
     try {
-      const response = await confirmResetPassword(values);
-      navigate("/login", {replace: true, state:{"detail":response.detail}});
-    } catch (err:unknown) {
-        if(isAxiosError(err)){
-            console.log(err.response?.data);
-        }else{
-            setError("root", {
-              message:
-                "We can't send the verification links right now, please try again later!",
-            });
+      const response = await confirmResetPassword({
+        token,
+        new_password: values.new_password,
+      });
+
+      navigate("/login", {
+        replace: true,
+        state: { success: response.detail },
+      });
+    } catch (err: unknown) {
+      if (isAxiosError(err)) {
+        const data = err.response?.data;
+
+        if (!data) {
+          setError("root", {
+            message: "Something went wrong. Please try again later!",
+          });
+          return;
         }
+
+        if(data.detail){
+          navigate("/login", {
+            replace: true,
+            state: {error: data.detail}
+          });
+          return;
+        }
+
+        if (data.token?.length > 0) {
+          navigate("/login", {
+            replace: true,
+            state: { error: data.token[0] },
+          });
+          return;
+        }
+
+        if (data.new_password?.length > 0) {
+          setError("new_password", {
+            type: "server",
+            message: data.new_password[0],
+          });
+          return;
+        }
+          navigate("/login", {
+            replace: true,
+            state: { error: "We can't complete this process right now. Please try again later!" },
+          });
+          return;
+      } else {
+        setError("root", {
+          message:
+            "We can't complete this process right now. Please try again later!",
+        });
+      }
     }
   };
 
   return token ? (
     <div className="w-88 max-w-full space-y-6 p-2 sm:w-104 sm:p-4">
       <AuthHeader title="Reset your password" subtitle="" />
+
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4" noValidate>
         <FormError message={errors.root?.message} />
+
         <div className="space-y-2">
           <PasswordField
             label="New Password"
@@ -69,15 +131,17 @@ const ResetPassword = () => {
               },
             })}
           />
+
           <PasswordStrength password={new_password} />
         </div>
+
         <Button type="submit" loading={isSubmitting}>
           {isSubmitting ? "Resetting..." : "Reset Password"}
         </Button>
       </form>
     </div>
   ) : (
-    <Navigate to={"/"} replace />
+    <Navigate to="/" replace />
   );
 };
 
