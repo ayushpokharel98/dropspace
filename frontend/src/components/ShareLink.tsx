@@ -1,14 +1,24 @@
-import { Link } from "lucide-react";
+import { HardDrive } from "lucide-react";
+import { useNavigate } from "react-router";
 
 const ShareLink = () => {
-    return (
-        <div className="rounded-2xl bg-green-400/20 flex flex-col gap-3 py-8 justify-center items-center border-2 border-dashed border-brand-cyan">
-            <span className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 hover:scale-105 duration-300 active:scale-95">
-                <Link />
-            </span>
-            <p className="font-semibold">Share Link</p>
-        </div>
-    )
-}
+  const navigate = useNavigate();
 
-export default ShareLink
+  return (
+    <button
+      type="button"
+      onClick={() => navigate("/myfiles")}
+      className="flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-brand-cyan bg-emerald-400/15 p-6 transition hover:bg-emerald-400/25"
+    >
+      <span className="grid size-14 place-items-center rounded-full bg-linear-to-br from-brand-cyan via-brand-blue to-brand-violet text-white shadow-lg shadow-brand-blue/30 transition duration-300 hover:scale-105 active:scale-95">
+        <HardDrive />
+      </span>
+      <p className="font-semibold">Open My Drive</p>
+      <p className="text-center text-xs text-ink-muted">
+        Browse all folders & files
+      </p>
+    </button>
+  );
+};
+
+export default ShareLink;

@@ -10,6 +10,11 @@ import ForgotPassword from "./pages/ForgotPassword";
 import ResetPassword from "./pages/ResetPassword";
 import MainLayout from "./components/Layouts/MainLayout";
 import { VerifyEmail } from "./pages/VerifyEmail";
+import MyFiles from "./pages/MyFiles";
+import SharedWithMe from "./pages/SharedWithMe";
+import Recents from "./pages/Recents";
+import Starred from "./pages/Starred";
+import Trash from "./pages/Trash";
 const router = createBrowserRouter([
   {
     Component: ProtectedLayout,
@@ -20,6 +25,30 @@ const router = createBrowserRouter([
           {
             path: "/",
             Component: Home,
+          },
+          {
+            path: "/myfiles",
+            Component: MyFiles,
+          },
+          {
+            path: "/myfiles/folders/:folderId",
+            Component: MyFiles,
+          },
+          {
+            path: "/sharedwithme",
+            Component: SharedWithMe,
+          },
+          {
+            path: "/recent",
+            Component: Recents,
+          },
+          {
+            path: "/starred",
+            Component: Starred,
+          },
+          {
+            path: "/trash",
+            Component: Trash,
           },
         ],
       },

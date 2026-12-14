@@ -27,7 +27,7 @@ import {
   uploadProfilePicture,
   sendVerificationMail as APISendVerification,
 } from "../../services/AuthService";
-import type { EmailValues, UserDetail } from "../../types/Auth";
+import type { UserDetail } from "../../types/Auth";
 import { useToast } from "../contexts/ToastContext";
 import type { ToastType } from "../../types/Toast";
 import type { LocationStateType } from "../../types/Normal";

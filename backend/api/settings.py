@@ -48,7 +48,8 @@ INSTALLED_APPS = [
     'phonenumber_field',
     'corsheaders',
     
-    'users'
+    'users',
+    'drive',
 ]
 
 CORS_ALLOWED_ORIGINS = [
@@ -224,5 +225,29 @@ CACHES = {
         ),
         "LOCATION": "redis://redis:6379/2",
         "TIMEOUT": 300,
+    },
+}
+
+# Drive & File Upload Settings
+DRIVE_USER_QUOTA_BYTES = int(
+    os.environ.get("DRIVE_USER_QUOTA_BYTES", str(15 * 1024 * 1024 * 1024))
+)  # 15 GiB per user
+DRIVE_MULTIPART_THRESHOLD_BYTES = int(
+    os.environ.get("DRIVE_MULTIPART_THRESHOLD_BYTES", str(10 * 1024 * 1024))
+)  # 10 MiB
+DRIVE_DEFAULT_PART_SIZE_BYTES = int(
+    os.environ.get("DRIVE_DEFAULT_PART_SIZE_BYTES", str(5 * 1024 * 1024))
+)  # 5 MiB minimum S3 part size
+DRIVE_STALE_UPLOAD_HOURS = int(os.environ.get("DRIVE_STALE_UPLOAD_HOURS", "24"))
+DRIVE_TRASH_RETENTION_DAYS = int(os.environ.get("DRIVE_TRASH_RETENTION_DAYS", "30"))
+
+CELERY_BEAT_SCHEDULE = {
+    "cleanup-stale-drive-uploads-hourly": {
+        "task": "drive.tasks.cleanup_stale_uploads_task",
+        "schedule": timedelta(hours=1),
+    },
+    "purge-expired-drive-trash-daily": {
+        "task": "drive.tasks.purge_expired_trash_task",
+        "schedule": timedelta(days=1),
     },
 }

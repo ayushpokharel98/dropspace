@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Bell, ChevronDown, LogOut, Search, UserRound } from "lucide-react";
 
 import mark from "../../src/assets/logo-mark.png";
@@ -9,9 +9,20 @@ import { useNavigate } from "react-router";
 
 const Navbar = () => {
   const [open, setOpen] = useState(false);
+  const [searchValue, setSearchValue] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
   const { logout } = useAuth();
   const navigate = useNavigate();
+
+  const handleSearchSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const q = searchValue.trim();
+    if (q) {
+      navigate(`/myfiles?q=${encodeURIComponent(q)}`);
+    } else {
+      navigate("/myfiles");
+    }
+  };
   useEffect(()=>{
     const handleClickOutside = (event:MouseEvent) => {
       if(open && menuRef.current && !menuRef.current.contains(event.target as Node)){
@@ -30,14 +41,16 @@ const Navbar = () => {
         <span className="hidden text-lg font-bold tracking-tight sm:block">DropSpace</span>
       </a>
 
-      <div className="relative mx-auto w-full max-w-xl">
+      <form onSubmit={handleSearchSubmit} className="relative mx-auto w-full max-w-xl">
         <Search className="pointer-events-none absolute left-4 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
         <input
           type="search"
+          value={searchValue}
+          onChange={(e) => setSearchValue(e.target.value)}
           placeholder="Search files and folders"
           className="w-full rounded-2xl border border-line bg-surface py-2.5 pl-11 pr-4 text-sm outline-none transition placeholder:text-ink-muted focus:border-accent focus:ring-4 focus:ring-accent/20"
         />
-      </div>
+      </form>
 
       <div className="flex shrink-0 items-center gap-1">
         <ThemeToggle />

@@ -4,7 +4,6 @@ import type {
     EmailValues,
   LoginFormValues,
   ProfileUpdatePayload,
-  ResetPasswordValues,
   TokenResponse,
   UserDetail,
 } from "../types/Auth";

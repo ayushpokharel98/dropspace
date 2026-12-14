@@ -9,7 +9,11 @@ class AuthService:
     @classmethod
     @transaction.atomic
     def register(cls, **data):
+        from drive.services import get_or_create_root_folder
+
+        data["email"] = data["email"].strip().lower()
         user = User.objects.create_user(**data)
+        get_or_create_root_folder(user)
         ActionTokenService.create_token(
             user=user,
             purpose=ActionToken.Purpose.EMAIL_VERIFICATION,

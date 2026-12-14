@@ -1,0 +1,94 @@
+from django.urls import path
+from drive.views import (
+    FileDetailView,
+    FileDownloadView,
+    FileRestoreView,
+    FileTrashView,
+    FolderContentsView,
+    FolderCreateView,
+    FolderDetailView,
+    FolderRestoreView,
+    FolderTrashView,
+    FolderTreeView,
+    RecentsListView,
+    SearchDriveView,
+    StarredListView,
+    StorageQuotaView,
+    TrashListView,
+    UploadAbortView,
+    UploadCompleteView,
+    UploadInitiateView,
+    UploadPartsStatusView,
+    UploadPartUrlsView,
+)
+
+urlpatterns = [
+    path("quota/", StorageQuotaView.as_view(), name="drive-quota"),
+    path("starred/", StarredListView.as_view(), name="drive-starred"),
+    path("recent/", RecentsListView.as_view(), name="drive-recent"),
+    path("search/", SearchDriveView.as_view(), name="drive-search"),
+    path("trash/", TrashListView.as_view(), name="drive-trash"),
+    # Folders
+    path("folders/", FolderCreateView.as_view(), name="drive-folder-create"),
+    path("folders/tree/", FolderTreeView.as_view(), name="drive-folder-tree"),
+    path("folders/root/", FolderContentsView.as_view(), name="drive-folder-root"),
+    path(
+        "folders/<uuid:folder_id>/",
+        FolderDetailView.as_view(),
+        name="drive-folder-detail",
+    ),
+    path(
+        "folders/<uuid:folder_id>/contents/",
+        FolderContentsView.as_view(),
+        name="drive-folder-contents",
+    ),
+    path(
+        "folders/<uuid:folder_id>/trash/",
+        FolderTrashView.as_view(),
+        name="drive-folder-trash",
+    ),
+    path(
+        "folders/<uuid:folder_id>/restore/",
+        FolderRestoreView.as_view(),
+        name="drive-folder-restore",
+    ),
+    # Files
+    path("files/<uuid:file_id>/", FileDetailView.as_view(), name="drive-file-detail"),
+    path(
+        "files/<uuid:file_id>/trash/",
+        FileTrashView.as_view(),
+        name="drive-file-trash",
+    ),
+    path(
+        "files/<uuid:file_id>/restore/",
+        FileRestoreView.as_view(),
+        name="drive-file-restore",
+    ),
+    path(
+        "files/<uuid:file_id>/download/",
+        FileDownloadView.as_view(),
+        name="drive-file-download",
+    ),
+    # Uploads (Single PUT + Multipart + Resume + Abort)
+    path("uploads/initiate/", UploadInitiateView.as_view(), name="drive-upload-initiate"),
+    path(
+        "uploads/<uuid:file_id>/part-url/",
+        UploadPartUrlsView.as_view(),
+        name="drive-upload-part-url",
+    ),
+    path(
+        "uploads/<uuid:file_id>/parts/",
+        UploadPartsStatusView.as_view(),
+        name="drive-upload-parts-status",
+    ),
+    path(
+        "uploads/<uuid:file_id>/complete/",
+        UploadCompleteView.as_view(),
+        name="drive-upload-complete",
+    ),
+    path(
+        "uploads/<uuid:file_id>/abort/",
+        UploadAbortView.as_view(),
+        name="drive-upload-abort",
+    ),
+]

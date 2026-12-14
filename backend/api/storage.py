@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from typing import BinaryIO
+from urllib.parse import quote
 from uuid import uuid4
+import logging
 import re
 
 from django.conf import settings
@@ -9,6 +11,9 @@ from django.conf import settings
 from botocore.exceptions import ClientError
 
 from api.s3 import get_s3_client
+
+logger = logging.getLogger(__name__)
+_BUCKET_READY = False
 
 
 class StorageError(Exception):
@@ -102,14 +107,87 @@ def upload_fileobj(
         ) from exc
 
 
+def sanitize_disposition_filename(filename: str) -> tuple[str, str]:
+    """
+    Return (ascii_fallback, utf8_percent_encoded) safe for Content-Disposition.
+    Strips control characters, quotes, and path separators.
+    """
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/]+', "_", filename).strip()
+    if not cleaned:
+        cleaned = "download"
+    ascii_fallback = cleaned.encode("ascii", "ignore").decode("ascii").strip() or "download"
+    ascii_fallback = ascii_fallback.replace('"', "_")
+    utf8_encoded = quote(cleaned, safe="")
+    return ascii_fallback, utf8_encoded
+
+
+def ensure_bucket_ready() -> None:
+    """
+    Ensure the configured bucket exists and attempts to apply CORS rules
+    exposing ETag for direct browser single & multipart uploads.
+    """
+    global _BUCKET_READY
+    if _BUCKET_READY:
+        return
+
+    client = get_s3_client()
+    bucket = get_bucket_name()
+
+    try:
+        client.head_bucket(Bucket=bucket)
+    except ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if code in {"404", "NoSuchBucket", "NotFound"}:
+            try:
+                client.create_bucket(Bucket=bucket)
+            except ClientError as create_exc:
+                logger.warning("Could not auto-create bucket %s: %s", bucket, create_exc)
+        else:
+            logger.warning("head_bucket check failed for %s: %s", bucket, exc)
+
+    allowed_origins = list(
+        dict.fromkeys(
+            filter(
+                None,
+                [
+                    getattr(settings, "FRONTEND_URL", "").rstrip("/"),
+                    "http://localhost:5173",
+                    "http://127.0.0.1:5173",
+                ],
+            )
+        )
+    )
+    try:
+        client.put_bucket_cors(
+            Bucket=bucket,
+            CORSConfiguration={
+                "CORSRules": [
+                    {
+                        "AllowedHeaders": ["*"],
+                        "AllowedMethods": ["GET", "PUT", "POST", "HEAD", "DELETE"],
+                        "AllowedOrigins": allowed_origins,
+                        "ExposeHeaders": ["ETag", "etag", "Content-Length", "Content-Type"],
+                        "MaxAgeSeconds": 3600,
+                    }
+                ]
+            },
+        )
+    except ClientError as exc:
+        logger.debug("put_bucket_cors skipped/unsupported on storage backend: %s", exc)
+
+    _BUCKET_READY = True
+
+
 def generate_download_url(
     object_key: str,
     *,
     expires_in: int = 300,
     download_filename: str | None = None,
+    inline: bool = False,
+    response_content_type: str | None = None,
 ) -> str:
     """
-    Generate a temporary URL for downloading an object.
+    Generate a temporary URL for downloading or previewing an object.
     """
 
     client = get_s3_client(
@@ -122,9 +200,14 @@ def generate_download_url(
     }
 
     if download_filename:
+        disposition_type = "inline" if inline else "attachment"
+        ascii_name, utf8_name = sanitize_disposition_filename(download_filename)
         params["ResponseContentDisposition"] = (
-            f'attachment; filename="{download_filename}"'
+            f"{disposition_type}; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
         )
+
+    if response_content_type:
+        params["ResponseContentType"] = response_content_type
 
     try:
         return client.generate_presigned_url(
@@ -337,6 +420,62 @@ def abort_multipart_upload(
         )
 
     except ClientError as exc:
+        error_code = str(exc.response.get("Error", {}).get("Code", ""))
+        if error_code in {"404", "NoSuchUpload", "NotFound"}:
+            return
         raise StorageError(
             "Failed to abort multipart upload."
         ) from exc
+
+
+def list_uploaded_parts(
+    *,
+    object_key: str,
+    upload_id: str,
+) -> list[dict]:
+    """
+    Return all already-uploaded parts for an active multipart upload,
+    ordered by PartNumber: [{"PartNumber": int, "ETag": str, "Size": int}, ...]
+    """
+    client = get_s3_client()
+    bucket = get_bucket_name()
+    parts: list[dict] = []
+    part_number_marker: int | None = None
+
+    try:
+        while True:
+            kwargs: dict = {
+                "Bucket": bucket,
+                "Key": object_key,
+                "UploadId": upload_id,
+                "MaxParts": 1000,
+            }
+            if part_number_marker is not None:
+                kwargs["PartNumberMarker"] = part_number_marker
+
+            response = client.list_parts(**kwargs)
+            for item in response.get("Parts", []) or []:
+                parts.append(
+                    {
+                        "PartNumber": int(item["PartNumber"]),
+                        "ETag": item["ETag"],
+                        "Size": int(item.get("Size", 0)),
+                    }
+                )
+
+            if not response.get("IsTruncated"):
+                break
+
+            next_marker = response.get("NextPartNumberMarker")
+            if next_marker is None:
+                break
+            part_number_marker = int(next_marker)
+
+        parts.sort(key=lambda p: p["PartNumber"])
+        return parts
+
+    except ClientError as exc:
+        error_code = str(exc.response.get("Error", {}).get("Code", ""))
+        if error_code in {"404", "NoSuchUpload", "NotFound"}:
+            raise ObjectNotFoundError("Multipart upload does not exist.") from exc
+        raise StorageError("Failed to list uploaded parts.") from exc

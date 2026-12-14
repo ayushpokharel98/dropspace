@@ -44,6 +44,8 @@ export interface EmailValues {
   email: string;
 }
 
+export type ForgotPasswordValues = EmailValues;
+
 export interface ResetPasswordValues {
   new_password: string;
 }

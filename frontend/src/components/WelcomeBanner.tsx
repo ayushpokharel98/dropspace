@@ -1,5 +1,3 @@
-import { Upload } from "lucide-react";
-
 import bannerLight from "../../src/assets/welcome-light.svg";
 import bannerDark from "../../src/assets/welcome-dark.svg";
 

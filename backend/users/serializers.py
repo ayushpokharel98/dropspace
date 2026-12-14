@@ -70,6 +70,7 @@ class UserProfileUpdateSerializer(serializers.ModelSerializer):
             "date_joined",
             "is_verified",
             "profile_picture",
+            "email"
         ]
         extra_kwargs = {
             "first_name": {"max_length": 25},

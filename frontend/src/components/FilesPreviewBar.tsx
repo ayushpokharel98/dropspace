@@ -85,7 +85,7 @@ const FilesPreviewBar = ({ previews, handleFileRemove, handleUpload }: FilesPrev
                             <div className="min-w-0">
                                 <a
                                     href={file.url}
-                                    target="_blank"
+                                    download={file.name}
                                     rel="noopener noreferrer"
                                     title={file.name}
                                     className="block truncate text-sm font-medium hover:underline"

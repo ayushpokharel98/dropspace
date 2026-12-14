@@ -1,28 +1,41 @@
-import  Sidebar  from "../Sidebar";
+import Sidebar from "../Sidebar";
 import Navbar from "../Navbar";
 import { Link, Outlet } from "react-router";
 import { useAuth } from "../../contexts/AuthContext";
+import { UploadProvider } from "../../contexts/UploadContext";
+import { UploadProgressTray } from "../drive/UploadProgressTray";
 
 const MainLayout = () => {
-    const {user} = useAuth();
-  return (
-    <div className="w-full max-h-screen">
-      <Navbar />
+  const { user } = useAuth();
 
-      <div className="w-full flex flex-col sm:flex-row-reverse max-h-[calc(100vh-4rem)]">
-            {
-                user?.is_verified ? <Outlet /> : (
-                    <div className="flex-1 flex justify-center items-center p-4 min-h-[calc(100vh-4rem)]">
-                        <div className="rounded-2xl border border-line bg-raised flex flex-col p-4 text-sm font-semibold text-center justify-center items-center ">
-                          Your email has not yet been verified, please verify it before continuing with DropSpace!
-                          <Link to={"/profile"} className="p-2 mt-2 rounded-2xl bg-linear-to-r from-brand-blue/60 via-brand-violet/60 to-brand-navy/60 w-18inline-flex items-center justify-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-brand-blue/20 hover:brightness-110 disabled:opacity-60"> Profile </Link>
-                        </div>
-                    </div>
-                )
-            }
+  return (
+    <UploadProvider>
+      <div className="max-h-screen w-full">
+        <Navbar />
+
+        <div className="flex max-h-[calc(100vh-4rem)] w-full flex-col sm:flex-row-reverse">
+          {user?.is_verified ? (
+            <Outlet />
+          ) : (
+            <div className="flex min-h-[calc(100vh-4rem)] flex-1 items-center justify-center p-4">
+              <div className="flex flex-col items-center justify-center rounded-2xl border border-line bg-raised p-6 text-center text-sm font-semibold">
+                Your email has not yet been verified. Please verify it before
+                continuing with DropSpace!
+                <Link
+                  to="/profile"
+                  className="mt-3 inline-flex items-center justify-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-brand-blue/20 hover:brightness-110"
+                >
+                  Go to Profile
+                </Link>
+              </div>
+            </div>
+          )}
           <Sidebar />
         </div>
+
+        {user?.is_verified && <UploadProgressTray />}
       </div>
+    </UploadProvider>
   );
 };
 

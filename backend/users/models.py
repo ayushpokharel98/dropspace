@@ -42,6 +42,12 @@ class CustomUser(AbstractUser):
     def full_name(self):
         return f"{self.first_name} {self.last_name}"
 
+    def save(self, *args, **kwargs):
+        if self.email:
+            self.email = self.email.strip().lower()
+
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return self.email
 

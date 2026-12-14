@@ -1,0 +1,135 @@
+export interface DriveFolder {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  is_root: boolean;
+  is_starred: boolean;
+  is_trashed: boolean;
+  trashed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DriveFile {
+  id: string;
+  name: string;
+  original_name: string;
+  folder_id: string;
+  folder_name: string;
+  mime_type: string;
+  size: number;
+  is_starred: boolean;
+  is_trashed: boolean;
+  trashed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BreadcrumbItem {
+  id: string;
+  name: string;
+  is_root: boolean;
+}
+
+export interface StorageUsage {
+  used_bytes: number;
+  pending_bytes: number;
+  quota_bytes: number;
+  available_bytes: number;
+}
+
+export interface FolderContentsResponse {
+  folder: DriveFolder;
+  breadcrumbs: BreadcrumbItem[];
+  folders: DriveFolder[];
+  files: DriveFile[];
+  storage: StorageUsage;
+}
+
+export interface TrashContentsResponse {
+  folders: DriveFolder[];
+  files: DriveFile[];
+  retention_days: number;
+  storage: StorageUsage;
+}
+
+export interface StarredContentsResponse {
+  folders: DriveFolder[];
+  files: DriveFile[];
+}
+
+export interface RecentsResponse {
+  files: DriveFile[];
+}
+
+export interface SearchDriveResponse {
+  folders: DriveFolder[];
+  files: DriveFile[];
+}
+
+export interface DownloadUrlResponse {
+  url: string;
+  filename: string;
+  mime_type: string;
+  inline: boolean;
+  expires_in: number;
+}
+
+export interface InitiateUploadResponse {
+  file_id: string;
+  folder_id: string;
+  filename: string;
+  mime_type: string;
+  mode: "single" | "multipart";
+  upload_url?: string;
+  upload_id?: string;
+  part_size: number | null;
+  total_parts: number;
+}
+
+export interface UploadedPartInfo {
+  PartNumber: number;
+  ETag: string;
+  Size?: number;
+}
+
+export interface UploadPartsStatusResponse {
+  file_id: string;
+  folder_id?: string;
+  filename?: string;
+  size?: number;
+  status: "uploading" | "completed" | "aborted";
+  mode: "single" | "multipart";
+  part_size: number | null;
+  total_parts: number;
+  uploaded_parts: UploadedPartInfo[];
+}
+
+export type UploadTaskStatus =
+  | "queued"
+  | "uploading"
+  | "offline"
+  | "completing"
+  | "done"
+  | "error"
+  | "canceled";
+
+export interface UploadTask {
+  id: string;
+  file: File;
+  fileId?: string;
+  folderId: string;
+  folderName: string;
+  filename: string;
+  mode?: "single" | "multipart";
+  status: UploadTaskStatus;
+  percent: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSeconds: number | null;
+  resumedFromParts: number;
+  totalParts: number;
+  completedPartsCount: number;
+  error?: string;
+}
