@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@p10node/office-engine": "^0.22.0",
     "@tailwindcss/vite": "^4.3.5",
     "axios": "^1.21.1",
     "lucide-react": "^1.77.0",

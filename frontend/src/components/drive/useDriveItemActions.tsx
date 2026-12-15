@@ -6,7 +6,10 @@ import {
   updateFile,
   updateFolder,
 } from "../../../services/DriveService";
-import { isSafePreviewMime } from "../../../services/fileUtils";
+import {
+  canPreviewFile,
+  isSafeInlineNativeMime,
+} from "../../../services/fileUtils";
 import type { DriveFile, DriveFolder } from "../../../types/Drive";
 import { useToast } from "../../contexts/ToastContext";
 import { useUploads } from "../../contexts/UploadContext";
@@ -98,19 +101,15 @@ export function useDriveItemActions(onChanged: () => void) {
   };
 
   const handlePreviewOrDownloadFile = async (file: DriveFile) => {
-    if (!isSafePreviewMime(file.mime_type)) {
+    if (!canPreviewFile(file.name, file.mime_type)) {
       await handleDownloadFile(file);
       return;
     }
     setPreviewFile(file);
     setPreviewUrl(null);
     try {
-      const res = await getFileDownloadUrl(file.id, true);
-      if (!res.inline) {
-        setPreviewFile(null);
-        window.open(res.url, "_blank", "noopener,noreferrer");
-        return;
-      }
+      const requestInline = isSafeInlineNativeMime(file.mime_type);
+      const res = await getFileDownloadUrl(file.id, requestInline);
       setPreviewUrl(res.url);
     } catch {
       setPreviewFile(null);

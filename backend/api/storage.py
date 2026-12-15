@@ -166,7 +166,14 @@ def ensure_bucket_ready() -> None:
                         "AllowedHeaders": ["*"],
                         "AllowedMethods": ["GET", "PUT", "POST", "HEAD", "DELETE"],
                         "AllowedOrigins": allowed_origins,
-                        "ExposeHeaders": ["ETag", "etag", "Content-Length", "Content-Type"],
+                        "ExposeHeaders": [
+                            "ETag",
+                            "etag",
+                            "Content-Length",
+                            "Content-Type",
+                            "Accept-Ranges",
+                            "Content-Range",
+                        ],
                         "MaxAgeSeconds": 3600,
                     }
                 ]

@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   AlertTriangle,
   Download,
@@ -9,7 +17,10 @@ import {
 } from "lucide-react";
 import { createPortal } from "react-dom";
 import { getFolderTree } from "../../../services/DriveService";
+import { getFilePreviewKind } from "../../../services/fileUtils";
 import type { DriveFolder } from "../../../types/Drive";
+
+const LazyOfficeDocPreview = lazy(() => import("./OfficeDocPreview"));
 
 interface BaseModalProps {
   open: boolean;
@@ -527,7 +538,7 @@ export const ConfirmDangerModal = ({
 };
 
 // ------------------------------------------------------------------
-// Safe Media / PDF Preview Modal
+// Rich Media, PDF & Office Engine Preview Modal
 // ------------------------------------------------------------------
 
 interface FilePreviewModalProps {
@@ -547,44 +558,60 @@ export const FilePreviewModal = ({
   onDownload,
   onClose,
 }: FilePreviewModalProps) => {
-  const lower = mimeType.toLowerCase();
-  const isImage = lower.startsWith("image/");
-  const isVideo = lower.startsWith("video/");
-  const isAudio = lower.startsWith("audio/");
-  const isPdf = lower === "application/pdf";
+  const previewKind = getFilePreviewKind(filename, mimeType);
+  const isWidePreview = previewKind === "office" || previewKind === "pdf";
 
   return (
     <ModalShell
       open={open}
       title={filename}
       onClose={onClose}
-      maxWidthClass="max-w-4xl"
+      maxWidthClass={isWidePreview ? "max-w-5xl" : "max-w-4xl"}
     >
       <div className="space-y-4">
-        <div className="flex max-h-[70vh] min-h-56 items-center justify-center overflow-auto rounded-xl border border-line bg-surface p-3">
+        <div
+          className={`flex max-h-[72vh] min-h-56 items-center justify-center overflow-auto rounded-xl border border-line bg-surface ${
+            previewKind === "office" ? "p-0" : "p-3"
+          }`}
+        >
           {!previewUrl ? (
             <Loader2 className="size-6 animate-spin text-accent" />
-          ) : isImage ? (
+          ) : previewKind === "image" ? (
             <img
               src={previewUrl}
               alt={filename}
-              className="max-h-[65vh] w-auto rounded-lg object-contain"
+              className="max-h-[66vh] w-auto rounded-lg object-contain"
             />
-          ) : isVideo ? (
+          ) : previewKind === "video" ? (
             <video
               src={previewUrl}
               controls
-              className="max-h-[65vh] w-full rounded-lg"
+              className="max-h-[66vh] w-full rounded-lg"
             />
-          ) : isAudio ? (
+          ) : previewKind === "audio" ? (
             <audio src={previewUrl} controls className="w-full max-w-md" />
-          ) : isPdf ? (
+          ) : previewKind === "pdf" ? (
             <iframe
               src={previewUrl}
               title={filename}
               sandbox="allow-same-origin"
-              className="h-[65vh] w-full rounded-lg border-0"
+              className="h-[68vh] w-full rounded-lg border-0"
             />
+          ) : previewKind === "office" ? (
+            <Suspense
+              fallback={
+                <div className="flex h-[68vh] w-full flex-col items-center justify-center gap-2 text-ink-muted">
+                  <Loader2 className="size-6 animate-spin text-accent" />
+                  <span className="text-xs">Loading document viewer…</span>
+                </div>
+              }
+            >
+              <LazyOfficeDocPreview
+                url={previewUrl}
+                filename={filename}
+                onDownload={onDownload}
+              />
+            </Suspense>
           ) : (
             <p className="text-sm text-ink-muted">
               Preview is not available for this file type.

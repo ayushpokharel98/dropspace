@@ -14,15 +14,16 @@ import {
   MoreVertical,
   Music,
   Pencil,
+  Presentation,
   Star,
   Trash2,
 } from "lucide-react";
 import { useNavigate } from "react-router";
 import {
+  canPreviewFile,
   formatShortDate,
   getFileExtension,
   getFileSize,
-  isSafePreviewMime,
 } from "../../../services/fileUtils";
 import type { DriveFile, DriveFolder } from "../../../types/Drive";
 
@@ -39,11 +40,17 @@ export function getFileTypeVisual(filename: string, mimeType: string) {
   if (mime.startsWith("audio/")) {
     return { Icon: Music, color: "text-amber-500 bg-amber-500/10" };
   }
-  if (mime === "application/pdf" || ["doc", "docx", "txt", "md"].includes(ext)) {
+  if (
+    mime === "application/pdf" ||
+    ["doc", "docx", "dotx", "rtf", "odt", "pages", "txt", "md", "markdown"].includes(ext)
+  ) {
     return { Icon: FileText, color: "text-blue-500 bg-blue-500/10" };
   }
-  if (["xls", "xlsx", "csv"].includes(ext)) {
+  if (["xls", "xlsx", "xlsm", "ods", "numbers", "csv", "tsv"].includes(ext)) {
     return { Icon: FileSpreadsheet, color: "text-emerald-500 bg-emerald-500/10" };
+  }
+  if (["ppt", "pptx", "ppsx", "odp", "key", "vsdx"].includes(ext)) {
+    return { Icon: Presentation, color: "text-rose-500 bg-rose-500/10" };
   }
   if (["zip", "rar", "7z", "tar", "gz"].includes(ext)) {
     return { Icon: Archive, color: "text-orange-500 bg-orange-500/10" };
@@ -191,7 +198,7 @@ export const DriveItemsView = ({
 
           {files.map((file) => {
             const { Icon, color } = getFileTypeVisual(file.name, file.mime_type);
-            const canPreview = isSafePreviewMime(file.mime_type);
+            const canPreview = canPreviewFile(file.name, file.mime_type);
             return (
               <div
                 key={file.id}
@@ -397,7 +404,7 @@ export const DriveItemsView = ({
                 file.name,
                 file.mime_type,
               );
-              const canPreview = isSafePreviewMime(file.mime_type);
+              const canPreview = canPreviewFile(file.name, file.mime_type);
               return (
                 <div
                   key={file.id}
