@@ -3,6 +3,8 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Lower
+from django.utils import timezone
+from django.core.exceptions import ValidationError
 
 
 class Folder(models.Model):
@@ -130,3 +132,59 @@ class FileObject(models.Model):
 
     def __str__(self) -> str:
         return f"{self.owner_id}:{self.original_name} ({self.status})"
+
+
+class ShareLink(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="public_shared_links",
+    )
+    token_hash = models.CharField(max_length=64, unique=True)
+    shared_folder = models.ForeignKey(
+        "Folder", on_delete=models.CASCADE, null=True, blank=True
+    )
+    shared_file = models.ForeignKey(
+        "FileObject", on_delete=models.CASCADE, null=True, blank=True
+    )
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    password = models.CharField(max_length=128, null=True, blank=True)
+
+    @property
+    def is_active(self) -> bool:
+        if self.revoked_at is not None:
+            return False
+        if self.expires_at and self.expires_at <= timezone.now():
+            return False
+        return True
+
+    @property
+    def is_password_protected(self) -> bool:
+        return bool(self.password)
+
+    def clean(self):
+        if bool(self.shared_folder) == bool(self.shared_file):
+            raise ValidationError(
+                "A ShareLink must target either a folder or a file, not both."
+            )
+
+        if (self.shared_folder and self.shared_folder.is_trashed) or (
+            self.shared_file and self.shared_file.is_trashed
+        ):
+            raise ValidationError(
+                "Cannot create or update a share link for a trashed item."
+            )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        target = (
+            self.shared_folder.name
+            if self.shared_folder
+            else self.shared_file.original_name
+        )
+        return f"{self.created_by_id}: {target}"

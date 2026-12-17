@@ -28,7 +28,7 @@ from api.storage import (
     get_object_metadata,
     list_uploaded_parts,
 )
-from drive.models import FileObject, Folder
+from drive.models import FileObject, Folder, ShareLink
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -1042,3 +1042,8 @@ def _safe_delete_object(object_key: str) -> None:
         delete_object(object_key)
     except StorageError:
         logger.warning("Failed to delete storage object %s", object_key)
+
+
+class DrivePublicShareService:
+    @staticmethod
+    

@@ -1,5 +1,6 @@
 from rest_framework import serializers
-from drive.models import FileObject, Folder
+from drive.models import FileObject, Folder, ShareLink
+from django.urls import reverse
 
 
 class FolderSerializer(serializers.ModelSerializer):
@@ -103,3 +104,33 @@ class CompletedPartItemSerializer(serializers.Serializer):
 
 class CompleteUploadSerializer(serializers.Serializer):
     parts = CompletedPartItemSerializer(many=True, required=False, default=list)
+
+
+class ShareLinkSerializer(serializers.Serializer):
+    shared_by = serializers.CharField(source="created_by.username")
+    shared_by_profile_picture = serializers.SerializerMethodField()
+    shared_folder_name = serializers.CharField(
+        source="shared_folder.name", read_only=True, null=True, blank=True
+    )
+    shared_file_name = serializers.CharField(
+        source="shared_file.original_name", read_only=True, null=True, blank=True
+    )
+
+    class Meta:
+        model = ShareLink
+        fields = [
+            "id",
+            "shared_by",
+            "shared_by_profile_picture",
+            "shared_by_folder_name",
+            "shared_by_file_name",
+            "is_active",
+            "is_password_protected"
+        ]
+
+    def get_profile_picture(self, obj):
+        if not obj.profile_picture_key:
+            return None
+        request = self.context.get("request")
+        path = reverse("profile-picture", kwargs={"user_id": obj.pk})
+        return request.build_absolute_uri(path) if request else path
