@@ -15,6 +15,7 @@ import {
   Music,
   Pencil,
   Presentation,
+  Share,
   Star,
   Trash2,
 } from "lucide-react";
@@ -282,6 +283,14 @@ export const DriveItemsView = ({
                     />
                     <MenuAction
                       icon={FolderInput}
+                      label="Move to…"
+                      onClick={() => {
+                        setOpenMenuId(null);
+                        onMoveFile(file);
+                      }}
+                    />
+                    <MenuAction
+                      icon={Share}
                       label="Move to…"
                       onClick={() => {
                         setOpenMenuId(null);

@@ -134,6 +134,14 @@ class FileObject(models.Model):
         return f"{self.owner_id}:{self.original_name} ({self.status})"
 
 
+import uuid
+
+from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.db import models
+from django.utils import timezone
+
+
 class ShareLink(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     created_by = models.ForeignKey(
@@ -148,15 +156,27 @@ class ShareLink(models.Model):
     shared_file = models.ForeignKey(
         "FileObject", on_delete=models.CASCADE, null=True, blank=True
     )
+    created_at = models.DateTimeField(auto_now_add=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     password = models.CharField(max_length=128, null=True, blank=True)
+
+    @property
+    def target(self):
+        if self.shared_folder_id:
+            return self.shared_folder
+        if self.shared_file_id:
+            return self.shared_file
+        return None
 
     @property
     def is_active(self) -> bool:
         if self.revoked_at is not None:
             return False
         if self.expires_at and self.expires_at <= timezone.now():
+            return False
+        target = self.target
+        if target is None or target.is_trashed:
             return False
         return True
 
@@ -165,16 +185,22 @@ class ShareLink(models.Model):
         return bool(self.password)
 
     def clean(self):
-        if bool(self.shared_folder) == bool(self.shared_file):
+        if bool(self.shared_folder_id) == bool(self.shared_file_id):
             raise ValidationError(
                 "A ShareLink must target either a folder or a file, not both."
             )
 
-        if (self.shared_folder and self.shared_folder.is_trashed) or (
-            self.shared_file and self.shared_file.is_trashed
-        ):
+        if self.revoked_at is not None:
+            return
+
+        try:
+            target = self.target
+        except ObjectDoesNotExist:
+            return
+
+        if target and target.is_trashed:
             raise ValidationError(
-                "Cannot create or update a share link for a trashed item."
+                "Cannot create or keep an active share link for a trashed item."
             )
 
     def save(self, *args, **kwargs):
@@ -182,9 +208,13 @@ class ShareLink(models.Model):
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:
-        target = (
-            self.shared_folder.name
-            if self.shared_folder
-            else self.shared_file.original_name
-        )
-        return f"{self.created_by_id}: {target}"
+        try:
+            if self.shared_folder_id:
+                target_name = self.shared_folder.name
+            elif self.shared_file_id:
+                target_name = self.shared_file.original_name
+            else:
+                target_name = "<unlinked>"
+        except ObjectDoesNotExist:
+            target_name = "<missing>"
+        return f"{self.created_by_id}: {target_name}"

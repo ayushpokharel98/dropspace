@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from api.storage import StorageError
-from drive.models import FileObject, Folder
+from drive.models import FileObject, Folder, ShareLink
 from drive.permissions import IsVerifiedUser
 from drive.serializers import (
     CompleteUploadSerializer,
@@ -20,6 +20,8 @@ from drive.serializers import (
     PartUrlsRequestSerializer,
     UpdateFileSerializer,
     UpdateFolderSerializer,
+    ShareLinkSerializer,
+    CreatePublicLinkSerializer,
 )
 from drive.services import (
     DriveFileService,
@@ -30,8 +32,12 @@ from drive.services import (
     get_or_create_root_folder,
     get_storage_usage,
     resolve_folder_for_user,
+    DrivePublicShareService,
 )
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils.timezone import timedelta
+from rest_framework import serializers
 
 class BaseDriveView(APIView):
     permission_classes = [IsAuthenticated, IsVerifiedUser]
@@ -317,7 +323,9 @@ class TrashListView(BaseDriveView):
             {
                 "folders": FolderSerializer(folders, many=True).data,
                 "files": FileObjectSerializer(files, many=True).data,
-                "retention_days": int(getattr(settings, "DRIVE_TRASH_RETENTION_DAYS", 30)),
+                "retention_days": int(
+                    getattr(settings, "DRIVE_TRASH_RETENTION_DAYS", 30)
+                ),
                 "storage": get_storage_usage(request.user),
             }
         )
@@ -432,4 +440,41 @@ class UploadAbortView(BaseDriveView):
                 "detail": "Upload aborted.",
                 "storage": get_storage_usage(request.user),
             }
+        )
+
+
+class CreatePublicLinkView(BaseDriveView):
+    def post(self, request):
+        serializer = CreatePublicLinkSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        data = serializer.validated_data
+
+        try:
+            shared_link, raw_token = DrivePublicShareService.create_link(
+                request.user,
+                shared_folder_id=data.get("folder_id"),
+                shared_file_id=data.get("file_id"),
+                password=data.get("password"),
+                expires_in=(
+                    timedelta(seconds=data["expires_in"])
+                    if data.get("expires_in") is not None
+                    else None
+                ),
+            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+
+        link_data = ShareLinkSerializer(
+            shared_link,
+            context={"request": request},
+        ).data
+
+        return Response(
+            {
+                "detail": "Link created successfully.",
+                "token": raw_token,
+                "link": link_data,
+            },
+            status=status.HTTP_201_CREATED,
         )

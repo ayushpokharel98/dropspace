@@ -12,6 +12,9 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from django.contrib.auth.hashers import make_password, check_password
+from users.utils.action_tokens import generate_action_token, hash_action_token
+from django.utils.timezone import timedelta
 
 from api.storage import (
     ObjectNotFoundError,
@@ -63,7 +66,7 @@ def validate_item_name(raw_name: str, *, label: str = "Name") -> str:
         raise ValidationError({label.lower(): f"{label} cannot exceed 255 characters."})
     if name in {".", ".."}:
         raise ValidationError({label.lower(): f"Invalid {label.lower()}."})
-    if re.search(r'[\x00-\x1f\x7f/\\]', name):
+    if re.search(r"[\x00-\x1f\x7f/\\]", name):
         raise ValidationError(
             {label.lower(): f"{label} cannot contain slashes or control characters."}
         )
@@ -185,9 +188,9 @@ def collect_descendant_folder_ids(root_folder_id: UUID, owner_id: int) -> list[U
 
     while frontier:
         children = list(
-            Folder.objects.filter(owner_id=owner_id, parent_id__in=frontier).values_list(
-                "id", flat=True
-            )
+            Folder.objects.filter(
+                owner_id=owner_id, parent_id__in=frontier
+            ).values_list("id", flat=True)
         )
         next_frontier = [cid for cid in children if cid not in seen]
         for cid in next_frontier:
@@ -301,13 +304,17 @@ def compute_part_size(total_size: int) -> int:
 class DriveFolderService:
     @staticmethod
     @transaction.atomic
-    def create_folder(user, *, name: str, parent_id: str | UUID | None = None) -> Folder:
+    def create_folder(
+        user, *, name: str, parent_id: str | UUID | None = None
+    ) -> Folder:
         clean_name = validate_item_name(name, label="Name")
         parent = resolve_folder_for_user(user, parent_id, include_trashed=False)
 
         if get_folder_depth(parent) >= MAX_FOLDER_DEPTH:
             raise ValidationError(
-                {"detail": f"Maximum folder nesting depth ({MAX_FOLDER_DEPTH}) reached."}
+                {
+                    "detail": f"Maximum folder nesting depth ({MAX_FOLDER_DEPTH}) reached."
+                }
             )
 
         if Folder.objects.filter(
@@ -350,21 +357,29 @@ class DriveFolderService:
 
         target_parent = folder.parent
         if parent_id is not None:
-            target_parent = resolve_folder_for_user(user, parent_id, include_trashed=False)
+            target_parent = resolve_folder_for_user(
+                user, parent_id, include_trashed=False
+            )
             if would_create_cycle(folder, target_parent):
                 raise ValidationError(
-                    {"parent_id": "Cannot move a folder into itself or one of its subfolders."}
+                    {
+                        "parent_id": "Cannot move a folder into itself or one of its subfolders."
+                    }
                 )
             if get_folder_depth(target_parent) >= MAX_FOLDER_DEPTH:
                 raise ValidationError(
-                    {"parent_id": f"Maximum folder nesting depth ({MAX_FOLDER_DEPTH}) reached."}
+                    {
+                        "parent_id": f"Maximum folder nesting depth ({MAX_FOLDER_DEPTH}) reached."
+                    }
                 )
 
         target_name = folder.name
         if name is not None:
             target_name = validate_item_name(name, label="Name")
 
-        if (target_parent != folder.parent or target_name.lower() != folder.name.lower()) and (
+        if (
+            target_parent != folder.parent or target_name.lower() != folder.name.lower()
+        ) and (
             Folder.objects.filter(
                 owner=user,
                 parent=target_parent,
@@ -389,14 +404,14 @@ class DriveFolderService:
     @transaction.atomic
     def trash_folder(user, *, folder_id: UUID) -> Folder:
         folder = (
-            Folder.objects.select_for_update()
-            .filter(owner=user, pk=folder_id)
-            .first()
+            Folder.objects.select_for_update().filter(owner=user, pk=folder_id).first()
         )
         if not folder:
             raise NotFound("Folder not found.")
         if folder.is_root:
-            raise PermissionDenied("The root 'My Drive' folder cannot be moved to Trash.")
+            raise PermissionDenied(
+                "The root 'My Drive' folder cannot be moved to Trash."
+            )
 
         if folder.is_trashed:
             return folder
@@ -456,7 +471,9 @@ class DriveFolderService:
             update_fields=["parent", "name", "is_trashed", "trashed_at", "updated_at"]
         )
 
-        Folder.objects.filter(owner=user, id__in=subtree_ids).exclude(pk=folder.pk).update(
+        Folder.objects.filter(owner=user, id__in=subtree_ids).exclude(
+            pk=folder.pk
+        ).update(
             is_trashed=False,
             trashed_at=None,
             updated_at=now,
@@ -476,9 +493,7 @@ class DriveFolderService:
     @transaction.atomic
     def permanently_delete_folder(user, *, folder_id: UUID) -> int:
         folder = (
-            Folder.objects.select_for_update()
-            .filter(owner=user, pk=folder_id)
-            .first()
+            Folder.objects.select_for_update().filter(owner=user, pk=folder_id).first()
         )
         if not folder:
             raise NotFound("Folder not found.")
@@ -534,7 +549,9 @@ class DriveFileService:
 
         target_folder = file_obj.folder
         if folder_id is not None:
-            target_folder = resolve_folder_for_user(user, folder_id, include_trashed=False)
+            target_folder = resolve_folder_for_user(
+                user, folder_id, include_trashed=False
+            )
 
         target_name = file_obj.original_name
         if name is not None:
@@ -555,7 +572,9 @@ class DriveFileService:
             .exists()
         ):
             raise ValidationError(
-                {"name": "A file with this name already exists in the destination folder."}
+                {
+                    "name": "A file with this name already exists in the destination folder."
+                }
             )
 
         file_obj.folder = target_folder
@@ -653,9 +672,9 @@ class DriveFileService:
     @transaction.atomic
     def empty_trash(user) -> int:
         trashed_folders = list(
-            Folder.objects.filter(owner=user, is_trashed=True, is_root=False).values_list(
-                "id", flat=True
-            )
+            Folder.objects.filter(
+                owner=user, is_trashed=True, is_root=False
+            ).values_list("id", flat=True)
         )
         all_folder_ids: set[UUID] = set()
         for fid in trashed_folders:
@@ -671,7 +690,9 @@ class DriveFileService:
 
         FileObject.objects.filter(owner=user, is_trashed=True).delete()
         if all_folder_ids:
-            Folder.objects.filter(owner=user, id__in=all_folder_ids, is_root=False).delete()
+            Folder.objects.filter(
+                owner=user, id__in=all_folder_ids, is_root=False
+            ).delete()
 
         if files_to_clean:
             from drive.tasks import dispatch_storage_cleanup
@@ -730,7 +751,9 @@ class DriveUploadService:
         if size < 0:
             raise ValidationError({"size": "File size cannot be negative."})
 
-        content_type = (mime_type or "application/octet-stream").strip() or "application/octet-stream"
+        content_type = (
+            mime_type or "application/octet-stream"
+        ).strip() or "application/octet-stream"
         if len(content_type) > 127:
             content_type = "application/octet-stream"
 
@@ -741,7 +764,10 @@ class DriveUploadService:
             folder = resolve_folder_for_user(user, folder_id, include_trashed=False)
 
             usage = get_storage_usage(user)
-            if usage["used_bytes"] + usage["pending_bytes"] + size > usage["quota_bytes"]:
+            if (
+                usage["used_bytes"] + usage["pending_bytes"] + size
+                > usage["quota_bytes"]
+            ):
                 raise ValidationError(
                     {
                         "detail": "Not enough storage space remaining in your 15 GB DropSpace quota."
@@ -839,7 +865,9 @@ class DriveUploadService:
         for part_num in part_numbers:
             if part_num < 1 or part_num > max_part:
                 raise ValidationError(
-                    {"part_numbers": f"Part number {part_num} is out of range (1..{max_part})."}
+                    {
+                        "part_numbers": f"Part number {part_num} is out of range (1..{max_part})."
+                    }
                 )
             urls[str(part_num)] = generate_part_upload_url(
                 object_key=file_obj.object_key,
@@ -912,9 +940,8 @@ class DriveUploadService:
         if file_obj.upload_id:
             expected_total = file_obj.total_parts
             client_parts = parts or []
-            needs_reconcile = (
-                len(client_parts) != expected_total
-                or any(not p.get("ETag") for p in client_parts)
+            needs_reconcile = len(client_parts) != expected_total or any(
+                not p.get("ETag") for p in client_parts
             )
 
             if needs_reconcile:
@@ -982,7 +1009,9 @@ class DriveUploadService:
                 locked_file.status = FileObject.Status.ABORTED
                 locked_file.upload_id = ""
                 locked_file.save(update_fields=["status", "upload_id", "updated_at"])
-                transaction.on_commit(lambda: _safe_delete_object(locked_file.object_key))
+                transaction.on_commit(
+                    lambda: _safe_delete_object(locked_file.object_key)
+                )
                 raise ValidationError(
                     {"detail": "Storage quota exceeded. Uploaded file was discarded."}
                 )
@@ -1046,4 +1075,52 @@ def _safe_delete_object(object_key: str) -> None:
 
 class DrivePublicShareService:
     @staticmethod
-    
+    @transaction.atomic
+    def create_link(
+        user,
+        *,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+        password: str | None = None,
+        expires_in: timedelta | None = None,
+    ) -> tuple[ShareLink, str]:
+        if bool(shared_folder_id) == bool(shared_file_id):
+            raise ValidationError("Provide either a folder or a file, not both.")
+
+        if expires_in is not None and expires_in <= timedelta(0):
+            raise ValidationError("Expiration must be a positive duration.")
+
+        shared_folder = None
+        shared_file = None
+
+        if shared_folder_id:
+            shared_folder = Folder.objects.filter(
+                id=shared_folder_id,
+                owner=user,
+                is_trashed=False,
+            ).first()
+            if shared_folder is None:
+                raise ValidationError("Folder not found or cannot be shared.")
+        else:
+            shared_file = FileObject.objects.filter(
+                id=shared_file_id,
+                owner=user,
+                is_trashed=False,
+            ).first()
+            if shared_file is None:
+                raise ValidationError("File not found or cannot be shared.")
+
+        raw_token, token_hash = generate_action_token()
+        expires_at = timezone.now() + expires_in if expires_in is not None else None
+        hashed_password = make_password(password) if password else None
+
+        shared_link = ShareLink.objects.create(
+            created_by=user,
+            shared_folder=shared_folder,
+            shared_file=shared_file,
+            token_hash=token_hash,
+            password=hashed_password,
+            expires_at=expires_at,
+        )
+
+        return shared_link, raw_token

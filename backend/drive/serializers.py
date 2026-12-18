@@ -106,15 +106,17 @@ class CompleteUploadSerializer(serializers.Serializer):
     parts = CompletedPartItemSerializer(many=True, required=False, default=list)
 
 
-class ShareLinkSerializer(serializers.Serializer):
-    shared_by = serializers.CharField(source="created_by.username")
+class ShareLinkSerializer(serializers.ModelSerializer):
+    shared_by = serializers.CharField(
+        source="created_by.username",
+        read_only=True,
+    )
+
     shared_by_profile_picture = serializers.SerializerMethodField()
-    shared_folder_name = serializers.CharField(
-        source="shared_folder.name", read_only=True, null=True, blank=True
-    )
-    shared_file_name = serializers.CharField(
-        source="shared_file.original_name", read_only=True, null=True, blank=True
-    )
+
+    is_active = serializers.BooleanField(read_only=True)
+
+    is_password_protected = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = ShareLink
@@ -122,15 +124,63 @@ class ShareLinkSerializer(serializers.Serializer):
             "id",
             "shared_by",
             "shared_by_profile_picture",
-            "shared_by_folder_name",
-            "shared_by_file_name",
+            "shared_folder",
+            "shared_file",
             "is_active",
-            "is_password_protected"
+            "is_password_protected",
+            "expires_at",
+            "revoked_at",
+            "created_at",
         ]
+        read_only_fields = fields
 
-    def get_profile_picture(self, obj):
-        if not obj.profile_picture_key:
+    def get_shared_by_profile_picture(self, obj):
+        if not obj.created_by.profile_picture_key:
             return None
+
         request = self.context.get("request")
-        path = reverse("profile-picture", kwargs={"user_id": obj.pk})
+
+        path = reverse(
+            "profile-picture",
+            kwargs={"user_id": obj.created_by_id},
+        )
+
         return request.build_absolute_uri(path) if request else path
+
+class CreatePublicLinkSerializer(serializers.Serializer):
+    folder_id = serializers.UUIDField(required=False, allow_null=True)
+    file_id = serializers.UUIDField(required=False, allow_null=True)
+
+    password = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        write_only=True,
+        max_length=128,
+    )
+
+    expires_in = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+    )
+    
+    def validate_password(self, value):
+            if value is None or value == "":
+                return None
+            if not value.strip():
+                raise serializers.ValidationError(
+                    "Password cannot consist solely of whitespace."
+                )
+            return value
+
+    def validate(self, attrs):
+        folder_id = attrs.get("folder_id")
+        file_id = attrs.get("file_id")
+
+        if bool(folder_id) == bool(file_id):
+            raise serializers.ValidationError(
+                "Provide either a folder ID or a file ID, not both."
+            )
+
+        return attrs

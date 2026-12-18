@@ -1,5 +1,5 @@
 from django.contrib import admin
-from drive.models import FileObject, Folder
+from drive.models import FileObject, Folder, ShareLink
 
 
 @admin.register(Folder)
@@ -23,3 +23,5 @@ class FileObjectAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "is_starred", "is_trashed")
     search_fields = ("original_name", "object_key", "owner__email")
+    
+admin.site.register(ShareLink)
