@@ -7,6 +7,8 @@ import type {
   InitiateUploadResponse,
   RecentsResponse,
   SearchDriveResponse,
+  ShareItemPayload,
+  ShareItemResponse,
   StarredContentsResponse,
   StorageUsage,
   TrashContentsResponse,
@@ -200,4 +202,34 @@ export async function abortUpload(
       method: "POST",
     },
   );
+}
+
+// ------------------------------------------------------------------
+// Share Test API (frontend stub)
+// ------------------------------------------------------------------
+
+export async function shareDriveItem(
+  payload: ShareItemPayload,
+): Promise<ShareItemResponse> {
+  const randomValue =
+    typeof crypto !== "undefined" && "randomUUID" in crypto
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2);
+
+  console.log("Share test API random value:", randomValue, payload);
+
+  await new Promise((resolve) => setTimeout(resolve, 200));
+
+  if (payload.mode === "public") {
+    return {
+      detail: "Link created successfully.",
+      token: randomValue,
+      share_url: `${window.location.origin}/shared/${randomValue}`,
+    };
+  }
+
+  return {
+    detail: `Shared with ${payload.recipient}.`,
+    token: randomValue,
+  };
 }

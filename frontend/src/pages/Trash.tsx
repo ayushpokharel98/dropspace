@@ -15,7 +15,7 @@ import {
 } from "../../services/DriveService";
 import { formatShortDate, getFileSize } from "../../services/fileUtils";
 import type { DriveFile, DriveFolder } from "../../types/Drive";
-import { getFileTypeVisual } from "../components/drive/DriveItemsView";
+import { getFileTypeVisual } from "../../services/fileTypeVisual";
 import { ConfirmDangerModal } from "../components/drive/DriveModals";
 import { useToast } from "../contexts/ToastContext";
 import { useUploads } from "../contexts/UploadContext";

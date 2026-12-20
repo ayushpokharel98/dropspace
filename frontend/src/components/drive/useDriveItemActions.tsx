@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   getFileDownloadUrl,
+  shareDriveItem,
   trashFile,
   trashFolder,
   updateFile,
@@ -17,6 +18,7 @@ import {
   FilePreviewModal,
   MoveItemModal,
   RenameModal,
+  ShareItemModal,
 } from "./DriveModals";
 
 type ActiveRename =
@@ -29,12 +31,18 @@ type ActiveMove =
   | { type: "file"; item: DriveFile }
   | null;
 
+type ActiveShare =
+  | { type: "folder"; item: DriveFolder }
+  | { type: "file"; item: DriveFile }
+  | null;
+
 export function useDriveItemActions(onChanged: () => void) {
   const { success, error: showError } = useToast();
   const { bumpDriveVersion } = useUploads();
 
   const [renameTarget, setRenameTarget] = useState<ActiveRename>(null);
   const [moveTarget, setMoveTarget] = useState<ActiveMove>(null);
+  const [shareTarget, setShareTarget] = useState<ActiveShare>(null);
   const [previewFile, setPreviewFile] = useState<DriveFile | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
 
@@ -163,6 +171,29 @@ export function useDriveItemActions(onChanged: () => void) {
         }}
       />
 
+      <ShareItemModal
+        key={
+          shareTarget
+            ? `${shareTarget.type}-${shareTarget.item.id}`
+            : "share-closed"
+        }
+        open={Boolean(shareTarget)}
+        itemName={shareTarget?.item.name ?? ""}
+        itemType={shareTarget?.type ?? "file"}
+        itemId={shareTarget?.item.id ?? ""}
+        onClose={() => setShareTarget(null)}
+        onCopied={() => success("Copied share link to clipboard")}
+        onSubmit={async (payload) => {
+          const res = await shareDriveItem(payload);
+          success(
+            payload.mode === "public"
+              ? `Created share link for "${shareTarget?.item.name ?? "item"}"`
+              : `Shared "${shareTarget?.item.name ?? "item"}" with ${payload.recipient}`,
+          );
+          return res;
+        }}
+      />
+
       <FilePreviewModal
         open={Boolean(previewFile)}
         filename={previewFile?.name ?? ""}
@@ -183,12 +214,14 @@ export function useDriveItemActions(onChanged: () => void) {
     onToggleStarFolder: (f: DriveFolder) => void handleToggleStarFolder(f),
     onRenameFolder: (f: DriveFolder) => setRenameTarget({ type: "folder", item: f }),
     onMoveFolder: (f: DriveFolder) => setMoveTarget({ type: "folder", item: f }),
+    onShareFolder: (f: DriveFolder) => setShareTarget({ type: "folder", item: f }),
     onTrashFolder: (f: DriveFolder) => void handleTrashFolder(f),
     onPreviewOrDownloadFile: (f: DriveFile) => void handlePreviewOrDownloadFile(f),
     onDownloadFile: (f: DriveFile) => void handleDownloadFile(f),
     onToggleStarFile: (f: DriveFile) => void handleToggleStarFile(f),
     onRenameFile: (f: DriveFile) => setRenameTarget({ type: "file", item: f }),
     onMoveFile: (f: DriveFile) => setMoveTarget({ type: "file", item: f }),
+    onShareFile: (f: DriveFile) => setShareTarget({ type: "file", item: f }),
     onTrashFile: (f: DriveFile) => void handleTrashFile(f),
     modals,
   };

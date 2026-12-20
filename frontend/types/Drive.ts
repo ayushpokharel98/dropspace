@@ -133,3 +133,30 @@ export interface UploadTask {
   completedPartsCount: number;
   error?: string;
 }
+
+export type ShareMode = "public" | "user";
+
+export interface SharePublicPayload {
+  mode: "public";
+  folder_id?: string | null;
+  file_id?: string | null;
+  password?: string | null;
+  expires_in?: number | null;
+}
+
+export interface ShareUserPayload {
+  mode: "user";
+  folder_id?: string | null;
+  file_id?: string | null;
+  recipient: string;
+  password?: string | null;
+  expires_in?: number | null;
+}
+
+export type ShareItemPayload = SharePublicPayload | ShareUserPayload;
+
+export interface ShareItemResponse {
+  detail: string;
+  token: string;
+  share_url?: string;
+}
