@@ -25,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { createPortal } from "react-dom";
-import { getFolderTree } from "../../../services/DriveService";
+import { getFolderTree, getOwnerShareLinks } from "../../../services/DriveService";
 import { getFilePreviewKind } from "../../../services/fileUtils";
 import type {
   DriveFolder,
@@ -690,12 +690,38 @@ export const ShareItemModal = ({
   const [error, setError] = useState("");
   const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [creatingNew, setCreatingNew] = useState(false);
+
+  useEffect(() => {
+    if (!open || mode !== "public" || !itemId || creatingNew) return;
+    let cancelled = false;
+    const params =
+      itemType === "folder" ? { folder_id: itemId } : { file_id: itemId };
+
+    getOwnerShareLinks(params)
+      .then((res) => {
+        if (cancelled) return;
+        const existing = res.links.find((link) => link.is_active && link.token);
+        if (existing?.token) {
+          setShareUrl(`${window.location.origin}/shared/${existing.token}`);
+          setCopied(false);
+        }
+      })
+      .catch(() => {
+        // Leave the create form available if loading existing links fails.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, mode, itemType, itemId, creatingNew]);
 
   const handleModeChange = (nextMode: ShareMode) => {
     setMode(nextMode);
     setError("");
     setShareUrl(null);
     setCopied(false);
+    setCreatingNew(false);
   };
 
   const handleCopy = async () => {
@@ -766,6 +792,7 @@ export const ShareItemModal = ({
         return;
       }
       if (res.share_url) {
+        setCreatingNew(false);
         setShareUrl(res.share_url);
         setCopied(false);
       } else {
@@ -867,6 +894,7 @@ export const ShareItemModal = ({
               <button
                 type="button"
                 onClick={() => {
+                  setCreatingNew(true);
                   setShareUrl(null);
                   setCopied(false);
                   setError("");

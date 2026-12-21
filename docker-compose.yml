@@ -69,6 +69,7 @@ services:
       EMAIL: ${EMAIL}
       PASSWORD: ${PASSWORD}
       FRONTEND_URL: ${FRONTEND_URL}
+      SHARE_LINK_ENCRYPTION_KEY: ${SHARE_LINK_ENCRYPTION_KEY}
     
     depends_on:
       db:
@@ -120,6 +121,7 @@ services:
       EMAIL: ${EMAIL}
       PASSWORD: ${PASSWORD}
       FRONTEND_URL: ${FRONTEND_URL}
+      SHARE_LINK_ENCRYPTION_KEY: ${SHARE_LINK_ENCRYPTION_KEY}
     depends_on:
       db:
         condition: service_healthy
@@ -151,6 +153,7 @@ services:
       EMAIL: ${EMAIL}
       PASSWORD: ${PASSWORD}
       FRONTEND_URL: ${FRONTEND_URL}
+      SHARE_LINK_ENCRYPTION_KEY: ${SHARE_LINK_ENCRYPTION_KEY}
     depends_on:
       db:
         condition: service_healthy

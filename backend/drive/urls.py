@@ -20,6 +20,8 @@ from drive.views import (
     UploadInitiateView,
     UploadPartsStatusView,
     UploadPartUrlsView,
+    CreatePublicLinkView,
+    PublicShareLinkDetailView,
 )
 
 urlpatterns = [
@@ -70,7 +72,9 @@ urlpatterns = [
         name="drive-file-download",
     ),
     # Uploads (Single PUT + Multipart + Resume + Abort)
-    path("uploads/initiate/", UploadInitiateView.as_view(), name="drive-upload-initiate"),
+    path(
+        "uploads/initiate/", UploadInitiateView.as_view(), name="drive-upload-initiate"
+    ),
     path(
         "uploads/<uuid:file_id>/part-url/",
         UploadPartUrlsView.as_view(),
@@ -90,5 +94,12 @@ urlpatterns = [
         "uploads/<uuid:file_id>/abort/",
         UploadAbortView.as_view(),
         name="drive-upload-abort",
+    ),
+    # Sharing with Links
+    path("share/public/", CreatePublicLinkView.as_view(), name="share_public_link"),
+    path(
+        "share/public/<str:raw_token>/",
+        PublicShareLinkDetailView.as_view(),
+        name="share_public_link_detail",
     ),
 ]

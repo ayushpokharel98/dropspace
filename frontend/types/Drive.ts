@@ -155,8 +155,23 @@ export interface ShareUserPayload {
 
 export type ShareItemPayload = SharePublicPayload | ShareUserPayload;
 
+export interface OwnerShareLink {
+  id: string;
+  token: string | null;
+  shared_by: string;
+  shared_by_profile_picture: string | null;
+  shared_folder: string | null;
+  shared_file: string | null;
+  is_active: boolean;
+  is_password_protected: boolean;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
 export interface ShareItemResponse {
   detail: string;
   token: string;
   share_url?: string;
+  link?: OwnerShareLink;
 }

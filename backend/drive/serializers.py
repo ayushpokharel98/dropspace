@@ -1,7 +1,7 @@
 from rest_framework import serializers
 from drive.models import FileObject, Folder, ShareLink
 from django.urls import reverse
-
+from drive.crypto import ShareTokenDecryptionError, decrypt_share_token
 
 class FolderSerializer(serializers.ModelSerializer):
     parent_id = serializers.UUIDField(read_only=True)
@@ -106,16 +106,13 @@ class CompleteUploadSerializer(serializers.Serializer):
     parts = CompletedPartItemSerializer(many=True, required=False, default=list)
 
 
-class ShareLinkSerializer(serializers.ModelSerializer):
+class PublicShareLinkSerializer(serializers.ModelSerializer):
     shared_by = serializers.CharField(
         source="created_by.username",
         read_only=True,
     )
-
     shared_by_profile_picture = serializers.SerializerMethodField()
-
     is_active = serializers.BooleanField(read_only=True)
-
     is_password_protected = serializers.BooleanField(read_only=True)
 
     class Meta:
@@ -129,7 +126,6 @@ class ShareLinkSerializer(serializers.ModelSerializer):
             "is_active",
             "is_password_protected",
             "expires_at",
-            "revoked_at",
             "created_at",
         ]
         read_only_fields = fields
@@ -146,6 +142,45 @@ class ShareLinkSerializer(serializers.ModelSerializer):
         )
 
         return request.build_absolute_uri(path) if request else path
+
+
+class OwnerShareLinkSerializer(PublicShareLinkSerializer):
+    token = serializers.SerializerMethodField()
+
+    class Meta(PublicShareLinkSerializer.Meta):
+        fields = [
+            "id",
+            "token",
+            "shared_by",
+            "shared_by_profile_picture",
+            "shared_folder",
+            "shared_file",
+            "is_active",
+            "is_password_protected",
+            "expires_at",
+            "revoked_at",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_token(self, obj) -> str | None:
+        request = self.context.get("request")
+        if request is not None:
+            user = getattr(request, "user", None)
+            if not user or not user.is_authenticated or user.pk != obj.created_by_id:
+                return None
+
+        cached = getattr(obj, "_raw_token", None)
+        if cached:
+            return cached
+
+        try:
+            return decrypt_share_token(obj.token_encrypted)
+        except ShareTokenDecryptionError:
+            return None
+
+
+ShareLinkSerializer = OwnerShareLinkSerializer
 
 class CreatePublicLinkSerializer(serializers.Serializer):
     folder_id = serializers.UUIDField(required=False, allow_null=True)

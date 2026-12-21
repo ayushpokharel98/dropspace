@@ -5,6 +5,7 @@ import type {
   DriveFolder,
   FolderContentsResponse,
   InitiateUploadResponse,
+  OwnerShareLink,
   RecentsResponse,
   SearchDriveResponse,
   ShareItemPayload,
@@ -204,32 +205,41 @@ export async function abortUpload(
   );
 }
 
-// ------------------------------------------------------------------
-// Share Test API (frontend stub)
-// ------------------------------------------------------------------
+export async function getOwnerShareLinks(params: {
+  folder_id?: string;
+  file_id?: string;
+}): Promise<{ links: OwnerShareLink[] }> {
+  return apiFetch<{ links: OwnerShareLink[] }>("/drive/share/public/", {
+    params,
+  });
+}
 
 export async function shareDriveItem(
   payload: ShareItemPayload,
 ): Promise<ShareItemResponse> {
-  const randomValue =
-    typeof crypto !== "undefined" && "randomUUID" in crypto
-      ? crypto.randomUUID()
-      : Math.random().toString(36).slice(2);
+  const response = await apiFetch<{
+    detail: string;
+    token: string;
+    link?: OwnerShareLink;
+  }>("/drive/share/public/", {
+    method: "POST",
+    data: payload,
+  });
 
-  console.log("Share test API random value:", randomValue, payload);
-
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const rawToken = response.link?.token ?? response.token;
 
   if (payload.mode === "public") {
     return {
-      detail: "Link created successfully.",
-      token: randomValue,
-      share_url: `${window.location.origin}/shared/${randomValue}`,
+      detail: response.detail || "Link created successfully.",
+      token: rawToken,
+      share_url: `${window.location.origin}/shared/${rawToken}`,
+      link: response.link,
     };
   }
 
   return {
     detail: `Shared with ${payload.recipient}.`,
-    token: randomValue,
+    token: rawToken,
+    link: response.link,
   };
 }

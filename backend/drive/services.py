@@ -31,6 +31,7 @@ from api.storage import (
     get_object_metadata,
     list_uploaded_parts,
 )
+from drive.crypto import encrypt_share_token
 from drive.models import FileObject, Folder, ShareLink
 
 logger = logging.getLogger(__name__)
@@ -1083,7 +1084,7 @@ class DrivePublicShareService:
         shared_file_id: UUID | None = None,
         password: str | None = None,
         expires_in: timedelta | None = None,
-    ) -> tuple[ShareLink, str]:
+    ) -> ShareLink:
         if bool(shared_folder_id) == bool(shared_file_id):
             raise ValidationError("Provide either a folder or a file, not both.")
 
@@ -1105,12 +1106,14 @@ class DrivePublicShareService:
             shared_file = FileObject.objects.filter(
                 id=shared_file_id,
                 owner=user,
+                status=FileObject.Status.COMPLETED,
                 is_trashed=False,
             ).first()
             if shared_file is None:
                 raise ValidationError("File not found or cannot be shared.")
 
         raw_token, token_hash = generate_action_token()
+        token_encrypted = encrypt_share_token(raw_token)
         expires_at = timezone.now() + expires_in if expires_in is not None else None
         hashed_password = make_password(password) if password else None
 
@@ -1119,8 +1122,48 @@ class DrivePublicShareService:
             shared_folder=shared_folder,
             shared_file=shared_file,
             token_hash=token_hash,
+            token_encrypted=token_encrypted,
             password=hashed_password,
             expires_at=expires_at,
         )
+        shared_link._raw_token = raw_token
 
-        return shared_link, raw_token
+        return shared_link
+
+    @staticmethod
+    def list_owner_links(
+        user,
+        *,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+    ) -> list[ShareLink]:
+        if shared_folder_id and shared_file_id:
+            raise ValidationError("Provide either a folder or a file, not both.")
+
+        qs = (
+            ShareLink.objects.select_related(
+                "created_by", "shared_folder", "shared_file"
+            )
+            .filter(created_by=user, revoked_at__isnull=True)
+            .order_by("-created_at")
+        )
+        if shared_folder_id:
+            qs = qs.filter(shared_folder_id=shared_folder_id)
+        elif shared_file_id:
+            qs = qs.filter(shared_file_id=shared_file_id)
+
+        return [link for link in qs if link.is_active]
+
+    @staticmethod
+    def get_active_link_by_token(raw_token: str) -> ShareLink:
+        token_hash = hash_action_token(raw_token)
+        link = (
+            ShareLink.objects.select_related(
+                "created_by", "shared_folder", "shared_file"
+            )
+            .filter(token_hash=token_hash)
+            .first()
+        )
+        if link is None or not link.is_active:
+            raise NotFound("Share link not found or no longer active.")
+        return link

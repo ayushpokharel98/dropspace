@@ -1,13 +1,19 @@
 from unittest.mock import patch
 
+from cryptography.fernet import Fernet
 from django.contrib.auth import get_user_model
-from django.test import TestCase, override_settings
+from django.test import RequestFactory, TestCase, override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from drive.models import FileObject, Folder
+from drive.crypto import decrypt_share_token
+from drive.models import FileObject, Folder, ShareLink
+from drive.serializers import OwnerShareLinkSerializer
+from users.utils.action_tokens import hash_action_token
 
 User = get_user_model()
+TEST_FERNET_KEY = Fernet.generate_key().decode("utf-8")
 
 
 @override_settings(
@@ -15,6 +21,7 @@ User = get_user_model()
     DRIVE_USER_QUOTA_BYTES=50 * 1024 * 1024,  # 50 MiB for quota tests
     DRIVE_MULTIPART_THRESHOLD_BYTES=10 * 1024 * 1024,  # 10 MiB
     DRIVE_DEFAULT_PART_SIZE_BYTES=5 * 1024 * 1024,  # 5 MiB
+    SHARE_LINK_ENCRYPTION_KEY=TEST_FERNET_KEY,
 )
 class DriveSystemTests(TestCase):
     def setUp(self):
@@ -251,3 +258,155 @@ class DriveSystemTests(TestCase):
         self.assertEqual(empty_res.status_code, status.HTTP_200_OK)
         self.assertEqual(empty_res.data["purged_files"], 1)
         mock_cleanup.assert_called_once()
+
+    def _create_sample_file(self, owner=None, name="report.pdf"):
+        owner = owner or self.user
+        root = Folder.objects.get_or_create(
+            owner=owner,
+            is_root=True,
+            defaults={"name": "My Drive", "parent": None},
+        )[0]
+        return FileObject.objects.create(
+            owner=owner,
+            folder=root,
+            original_name=name,
+            object_key=f"users/{owner.pk}/files/{name}",
+            mime_type="application/pdf",
+            size=2048,
+            status=FileObject.Status.COMPLETED,
+        )
+
+    def test_share_link_creation_encrypts_token_and_hides_db_secrets(self):
+        sample_file = self._create_sample_file()
+
+        res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(sample_file.id), "password": "secret-link-password"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+        raw_token = res.data["token"]
+        link_data = res.data["link"]
+        self.assertTrue(raw_token)
+        self.assertEqual(raw_token, link_data["token"])
+        self.assertTrue(link_data["is_password_protected"])
+
+        for forbidden_key in ("token_hash", "token_encrypted", "password"):
+            self.assertNotIn(forbidden_key, res.data)
+            self.assertNotIn(forbidden_key, link_data)
+
+        db_link = ShareLink.objects.get(pk=link_data["id"])
+        self.assertNotEqual(db_link.token_hash, raw_token)
+        self.assertEqual(db_link.token_hash, hash_action_token(raw_token))
+        self.assertTrue(db_link.token_encrypted)
+        self.assertNotEqual(db_link.token_encrypted, raw_token)
+        self.assertEqual(decrypt_share_token(db_link.token_encrypted), raw_token)
+
+    def test_share_link_copy_anytime_and_owner_isolation(self):
+        sample_file = self._create_sample_file()
+
+        create_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(sample_file.id)},
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        raw_token = create_res.data["token"]
+        link_id = create_res.data["link"]["id"]
+
+        # Fresh GET decrypts token_encrypted from DB and returns the same raw_token to owner
+        list_res = self.client.get(
+            f"/api/drive/share/public/?file_id={sample_file.id}"
+        )
+        self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(list_res.data["links"]), 1)
+        fetched_link = list_res.data["links"][0]
+        self.assertEqual(fetched_link["id"], link_id)
+        self.assertEqual(fetched_link["token"], raw_token)
+        for forbidden_key in ("token_hash", "token_encrypted", "password"):
+            self.assertNotIn(forbidden_key, fetched_link)
+
+        # Another authenticated user cannot list Alice's links
+        bob_client = APIClient()
+        bob_client.force_authenticate(user=self.other_user)
+        bob_list_res = bob_client.get(
+            f"/api/drive/share/public/?file_id={sample_file.id}"
+        )
+        self.assertEqual(bob_list_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bob_list_res.data["links"], [])
+
+        # Defense-in-depth: OwnerShareLinkSerializer with another user's request returns token=None
+        db_link = ShareLink.objects.select_related(
+            "created_by", "shared_folder", "shared_file"
+        ).get(pk=link_id)
+        bob_request = RequestFactory().get("/")
+        bob_request.user = self.other_user
+        bob_serialized = OwnerShareLinkSerializer(
+            db_link, context={"request": bob_request}
+        ).data
+        self.assertIsNone(bob_serialized["token"])
+
+    def test_public_share_link_lookup_uses_hash_and_omits_tokens(self):
+        sample_file = self._create_sample_file()
+        create_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(sample_file.id)},
+            format="json",
+        )
+        raw_token = create_res.data["token"]
+        link_id = create_res.data["link"]["id"]
+
+        anon_client = APIClient()
+        pub_res = anon_client.get(f"/api/drive/share/public/{raw_token}/")
+        self.assertEqual(pub_res.status_code, status.HTTP_200_OK)
+        pub_link = pub_res.data["link"]
+        self.assertEqual(pub_link["id"], link_id)
+        self.assertEqual(pub_link["shared_by"], self.user.username)
+        self.assertEqual(pub_link["shared_file"], sample_file.id)
+        for forbidden_key in (
+            "token",
+            "token_hash",
+            "token_encrypted",
+            "password",
+            "revoked_at",
+        ):
+            self.assertNotIn(forbidden_key, pub_link)
+
+        # Trashing the target item makes the public endpoint return 404
+        sample_file.is_trashed = True
+        sample_file.save(update_fields=["is_trashed"])
+        self.assertEqual(
+            anon_client.get(f"/api/drive/share/public/{raw_token}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Restore target, then revoke link -> still 404
+        sample_file.is_trashed = False
+        sample_file.save(update_fields=["is_trashed"])
+        db_link = ShareLink.objects.get(pk=link_id)
+        db_link.revoked_at = timezone.now()
+        db_link.save(update_fields=["revoked_at"])
+        self.assertEqual(
+            anon_client.get(f"/api/drive/share/public/{raw_token}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_share_link_multifernet_key_rotation(self):
+        sample_file = self._create_sample_file()
+        create_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(sample_file.id)},
+            format="json",
+        )
+        raw_token = create_res.data["token"]
+
+        new_key = Fernet.generate_key().decode("utf-8")
+        with override_settings(
+            SHARE_LINK_ENCRYPTION_KEY=f"{new_key},{TEST_FERNET_KEY}"
+        ):
+            list_res = self.client.get(
+                f"/api/drive/share/public/?file_id={sample_file.id}"
+            )
+            self.assertEqual(list_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(list_res.data["links"][0]["token"], raw_token)

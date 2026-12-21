@@ -4,7 +4,7 @@ from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Lower
 from django.utils import timezone
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 
 
 class Folder(models.Model):
@@ -134,14 +134,6 @@ class FileObject(models.Model):
         return f"{self.owner_id}:{self.original_name} ({self.status})"
 
 
-import uuid
-
-from django.conf import settings
-from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import models
-from django.utils import timezone
-
-
 class ShareLink(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     created_by = models.ForeignKey(
@@ -150,6 +142,7 @@ class ShareLink(models.Model):
         related_name="public_shared_links",
     )
     token_hash = models.CharField(max_length=64, unique=True)
+    token_encrypted = models.CharField(max_length=255, blank=True, default="")
     shared_folder = models.ForeignKey(
         "Folder", on_delete=models.CASCADE, null=True, blank=True
     )
@@ -189,6 +182,9 @@ class ShareLink(models.Model):
             raise ValidationError(
                 "A ShareLink must target either a folder or a file, not both."
             )
+
+        if self._state.adding and not self.token_encrypted:
+            raise ValidationError({"token_encrypted": "Encrypted token is required."})
 
         if self.revoked_at is not None:
             return

@@ -24,4 +24,24 @@ class FileObjectAdmin(admin.ModelAdmin):
     list_filter = ("status", "is_starred", "is_trashed")
     search_fields = ("original_name", "object_key", "owner__email")
     
-admin.site.register(ShareLink)
+@admin.register(ShareLink)
+class ShareLinkAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "created_by",
+        "shared_folder",
+        "shared_file",
+        "is_active",
+        "is_password_protected",
+        "expires_at",
+        "revoked_at",
+        "created_at",
+    )
+    list_filter = ("revoked_at", "expires_at", "created_at")
+    search_fields = (
+        "created_by__email",
+        "created_by__username",
+        "shared_folder__name",
+        "shared_file__original_name",
+    )
+    exclude = ("token_hash", "token_encrypted", "password")

@@ -240,6 +240,7 @@ DRIVE_DEFAULT_PART_SIZE_BYTES = int(
 )  # 5 MiB minimum S3 part size
 DRIVE_STALE_UPLOAD_HOURS = int(os.environ.get("DRIVE_STALE_UPLOAD_HOURS", "24"))
 DRIVE_TRASH_RETENTION_DAYS = int(os.environ.get("DRIVE_TRASH_RETENTION_DAYS", "30"))
+SHARE_LINK_ENCRYPTION_KEY = os.environ.get("SHARE_LINK_ENCRYPTION_KEY", "")
 
 CELERY_BEAT_SCHEDULE = {
     "cleanup-stale-drive-uploads-hourly": {

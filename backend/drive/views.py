@@ -4,7 +4,7 @@ from django.conf import settings
 from django.db.models import Q
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -20,7 +20,8 @@ from drive.serializers import (
     PartUrlsRequestSerializer,
     UpdateFileSerializer,
     UpdateFolderSerializer,
-    ShareLinkSerializer,
+    OwnerShareLinkSerializer,
+    PublicShareLinkSerializer,
     CreatePublicLinkSerializer,
 )
 from drive.services import (
@@ -444,6 +445,43 @@ class UploadAbortView(BaseDriveView):
 
 
 class CreatePublicLinkView(BaseDriveView):
+    def get(self, request):
+        raw_folder_id = request.query_params.get("folder_id")
+        raw_file_id = request.query_params.get("file_id")
+
+        folder_uuid = None
+        file_uuid = None
+
+        if raw_folder_id:
+            try:
+                folder_uuid = UUID(str(raw_folder_id))
+            except (ValueError, TypeError) as exc:
+                raise ValidationError({"folder_id": "Invalid folder UUID."}) from exc
+
+        if raw_file_id:
+            try:
+                file_uuid = UUID(str(raw_file_id))
+            except (ValueError, TypeError) as exc:
+                raise ValidationError({"file_id": "Invalid file UUID."}) from exc
+
+        if folder_uuid and file_uuid:
+            raise ValidationError("Provide either a folder ID or a file ID, not both.")
+
+        links = DrivePublicShareService.list_owner_links(
+            request.user,
+            shared_folder_id=folder_uuid,
+            shared_file_id=file_uuid,
+        )
+        return Response(
+            {
+                "links": OwnerShareLinkSerializer(
+                    links,
+                    many=True,
+                    context={"request": request},
+                ).data
+            }
+        )
+
     def post(self, request):
         serializer = CreatePublicLinkSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -451,7 +489,7 @@ class CreatePublicLinkView(BaseDriveView):
         data = serializer.validated_data
 
         try:
-            shared_link, raw_token = DrivePublicShareService.create_link(
+            shared_link = DrivePublicShareService.create_link(
                 request.user,
                 shared_folder_id=data.get("folder_id"),
                 shared_file_id=data.get("file_id"),
@@ -465,7 +503,7 @@ class CreatePublicLinkView(BaseDriveView):
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.messages)
 
-        link_data = ShareLinkSerializer(
+        link_data = OwnerShareLinkSerializer(
             shared_link,
             context={"request": request},
         ).data
@@ -473,8 +511,23 @@ class CreatePublicLinkView(BaseDriveView):
         return Response(
             {
                 "detail": "Link created successfully.",
-                "token": raw_token,
+                "token": link_data["token"],
                 "link": link_data,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+class PublicShareLinkDetailView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request, raw_token: str):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        return Response(
+            {
+                "link": PublicShareLinkSerializer(
+                    shared_link,
+                    context={"request": request},
+                ).data
+            }
         )
