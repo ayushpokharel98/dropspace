@@ -33,11 +33,12 @@ class ShareLinkAdmin(admin.ModelAdmin):
         "shared_file",
         "is_active",
         "is_password_protected",
+        "allow_download",
         "expires_at",
         "revoked_at",
         "created_at",
     )
-    list_filter = ("revoked_at", "expires_at", "created_at")
+    list_filter = ("allow_download", "revoked_at", "expires_at", "created_at")
     search_fields = (
         "created_by__email",
         "created_by__username",

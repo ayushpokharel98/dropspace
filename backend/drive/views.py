@@ -2,13 +2,14 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db.models import Q
+from django.http import FileResponse
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from api.storage import StorageError
+from api.storage import StorageError, sanitize_disposition_filename
 from drive.models import FileObject, Folder, ShareLink
 from drive.permissions import IsVerifiedUser
 from drive.serializers import (
@@ -22,7 +23,10 @@ from drive.serializers import (
     UpdateFolderSerializer,
     OwnerShareLinkSerializer,
     PublicShareLinkSerializer,
+    PublicSharedFileSerializer,
+    PublicSharedFolderSerializer,
     CreatePublicLinkSerializer,
+    VerifyPublicLinkPasswordSerializer,
 )
 from drive.services import (
     DriveFileService,
@@ -499,6 +503,7 @@ class CreatePublicLinkView(BaseDriveView):
                     if data.get("expires_in") is not None
                     else None
                 ),
+                allow_download=data.get("allow_download", True),
             )
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.messages)
@@ -518,16 +523,180 @@ class CreatePublicLinkView(BaseDriveView):
         )
 
 
+def _extract_unlock_token(request) -> str | None:
+    return (
+        request.headers.get("X-Share-Unlock-Token")
+        or request.query_params.get("unlock_token")
+        or None
+    )
+
+
+def _build_public_share_payload(
+    request,
+    shared_link: ShareLink,
+    *,
+    folder_id: str | None = None,
+    unlocked: bool,
+) -> dict:
+    item_type = "folder" if shared_link.shared_folder_id else "file"
+    base = {
+        "link": PublicShareLinkSerializer(
+            shared_link,
+            context={"request": request},
+        ).data,
+        "item_type": item_type,
+        "requires_password": not unlocked,
+        "unlocked": unlocked,
+    }
+    if not unlocked:
+        return base
+
+    if shared_link.shared_file_id:
+        base["file"] = PublicSharedFileSerializer(shared_link.shared_file).data
+        return base
+
+    current_folder = DrivePublicShareService.resolve_shared_folder(
+        shared_link,
+        folder_id=folder_id,
+    )
+    subfolders = Folder.objects.filter(
+        owner_id=shared_link.created_by_id,
+        parent=current_folder,
+        is_trashed=False,
+    ).order_by("name")
+    files = FileObject.objects.filter(
+        owner_id=shared_link.created_by_id,
+        folder=current_folder,
+        status=FileObject.Status.COMPLETED,
+        is_trashed=False,
+    ).order_by("-created_at")
+
+    base["root_folder"] = PublicSharedFolderSerializer(shared_link.shared_folder).data
+    base["folder"] = PublicSharedFolderSerializer(current_folder).data
+    base["breadcrumbs"] = DrivePublicShareService.get_shared_breadcrumbs(
+        shared_link.shared_folder,
+        current_folder,
+    )
+    base["folders"] = PublicSharedFolderSerializer(subfolders, many=True).data
+    base["files"] = PublicSharedFileSerializer(files, many=True).data
+    return base
+
+
 class PublicShareLinkDetailView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
 
     def get(self, request, raw_token: str):
         shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
-        return Response(
-            {
-                "link": PublicShareLinkSerializer(
-                    shared_link,
-                    context={"request": request},
-                ).data
-            }
+        unlocked = DrivePublicShareService.is_unlocked(
+            shared_link,
+            _extract_unlock_token(request),
         )
+        folder_id = request.query_params.get("folder_id")
+        return Response(
+            _build_public_share_payload(
+                request,
+                shared_link,
+                folder_id=folder_id,
+                unlocked=unlocked,
+            )
+        )
+
+
+class PublicShareLinkVerifyView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, raw_token: str):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        serializer = VerifyPublicLinkPasswordSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        unlock_token = DrivePublicShareService.verify_password(
+            shared_link,
+            serializer.validated_data["password"],
+        )
+        folder_id = request.query_params.get("folder_id")
+        payload = _build_public_share_payload(
+            request,
+            shared_link,
+            folder_id=folder_id,
+            unlocked=True,
+        )
+        return Response({"unlock_token": unlock_token, **payload})
+
+
+class PublicShareLinkPreviewView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request, raw_token: str):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        DrivePublicShareService.require_unlocked(
+            shared_link,
+            _extract_unlock_token(request),
+        )
+        file_id = request.query_params.get("file_id") or None
+        raw_inline = request.query_params.get("inline")
+        inline = raw_inline not in {"0", "false", "False"}
+
+        try:
+            payload = DrivePublicShareService.build_public_preview_url(
+                shared_link,
+                file_id=file_id,
+                inline=inline,
+            )
+        except StorageError:
+            return Response(
+                {"detail": "Could not generate preview link right now."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(payload)
+
+
+class PublicShareLinkDownloadView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def get(self, request, raw_token: str):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        DrivePublicShareService.require_unlocked(
+            shared_link,
+            _extract_unlock_token(request),
+        )
+        file_id = request.query_params.get("file_id") or None
+
+        if shared_link.shared_file_id or file_id:
+            try:
+                payload = DrivePublicShareService.build_public_file_download_url(
+                    shared_link,
+                    file_id=file_id,
+                )
+            except StorageError:
+                return Response(
+                    {"detail": "Could not generate download link right now."},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+            return Response(payload)
+
+        folder_id = request.query_params.get("folder_id") or None
+        try:
+            tmp_file, zip_filename, zip_size = (
+                DrivePublicShareService.build_shared_folder_zip(
+                    shared_link,
+                    folder_id=folder_id,
+                )
+            )
+        except StorageError:
+            return Response(
+                {"detail": "Could not prepare folder ZIP download right now."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        ascii_name, utf8_name = sanitize_disposition_filename(zip_filename)
+        response = FileResponse(tmp_file, content_type="application/zip")
+        response["Content-Length"] = str(zip_size)
+        response["Content-Disposition"] = (
+            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
+        )
+        return response

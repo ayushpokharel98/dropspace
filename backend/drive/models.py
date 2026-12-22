@@ -153,6 +153,7 @@ class ShareLink(models.Model):
     revoked_at = models.DateTimeField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     password = models.CharField(max_length=128, null=True, blank=True)
+    allow_download = models.BooleanField(default=True)
 
     @property
     def target(self):

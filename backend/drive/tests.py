@@ -1,3 +1,5 @@
+import io
+import zipfile
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
@@ -410,3 +412,361 @@ class DriveSystemTests(TestCase):
             )
             self.assertEqual(list_res.status_code, status.HTTP_200_OK)
             self.assertEqual(list_res.data["links"][0]["token"], raw_token)
+
+    def test_share_link_allow_download_flag_defaults_and_persists(self):
+        file_default = self._create_sample_file(name="default.pdf")
+        file_view_only = self._create_sample_file(name="viewonly.pdf")
+
+        res_default = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(file_default.id)},
+            format="json",
+        )
+        self.assertEqual(res_default.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res_default.data["link"]["allow_download"])
+        self.assertEqual(res_default.data["link"]["item_type"], "file")
+
+        res_view_only = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(file_view_only.id), "allow_download": False},
+            format="json",
+        )
+        self.assertEqual(res_view_only.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(res_view_only.data["link"]["allow_download"])
+
+        owner_list = self.client.get(
+            f"/api/drive/share/public/?file_id={file_view_only.id}"
+        )
+        self.assertEqual(owner_list.status_code, status.HTTP_200_OK)
+        self.assertFalse(owner_list.data["links"][0]["allow_download"])
+
+        anon_client = APIClient()
+        pub_res = anon_client.get(
+            f"/api/drive/share/public/{res_view_only.data['token']}/"
+        )
+        self.assertEqual(pub_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(pub_res.data["link"]["allow_download"])
+        self.assertEqual(pub_res.data["item_type"], "file")
+        self.assertEqual(pub_res.data["file"]["name"], "viewonly.pdf")
+
+    @patch("drive.services.generate_download_url", return_value="https://s3.local/presigned")
+    def test_public_file_preview_and_download_respect_allow_download(
+        self, mock_dl_url
+    ):
+        root = Folder.objects.get_or_create(
+            owner=self.user,
+            is_root=True,
+            defaults={"name": "My Drive", "parent": None},
+        )[0]
+        pdf_file = self._create_sample_file(name="guide.pdf")
+        bin_file = FileObject.objects.create(
+            owner=self.user,
+            folder=root,
+            original_name="firmware.bin",
+            object_key="users/1/files/firmware.bin",
+            mime_type="application/octet-stream",
+            size=4096,
+            status=FileObject.Status.COMPLETED,
+        )
+
+        # allow_download=True
+        pdf_open_token = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(pdf_file.id), "allow_download": True},
+            format="json",
+        ).data["token"]
+
+        # allow_download=False
+        pdf_locked_token = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(pdf_file.id), "allow_download": False},
+            format="json",
+        ).data["token"]
+
+        bin_locked_token = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(bin_file.id), "allow_download": False},
+            format="json",
+        ).data["token"]
+
+        anon_client = APIClient()
+
+        # Open PDF: preview & download succeed
+        prev_ok = anon_client.get(f"/api/drive/share/public/{pdf_open_token}/preview/")
+        self.assertEqual(prev_ok.status_code, status.HTTP_200_OK)
+        self.assertTrue(prev_ok.data["inline"])
+        dl_ok = anon_client.get(f"/api/drive/share/public/{pdf_open_token}/download/")
+        self.assertEqual(dl_ok.status_code, status.HTTP_200_OK)
+        self.assertFalse(dl_ok.data["inline"])
+        self.assertEqual(dl_ok.data["url"], "https://s3.local/presigned")
+
+        # View-only PDF: preview succeeds, download denied
+        prev_vo = anon_client.get(
+            f"/api/drive/share/public/{pdf_locked_token}/preview/"
+        )
+        self.assertEqual(prev_vo.status_code, status.HTTP_200_OK)
+        dl_vo = anon_client.get(
+            f"/api/drive/share/public/{pdf_locked_token}/download/"
+        )
+        self.assertEqual(dl_vo.status_code, status.HTTP_403_FORBIDDEN)
+
+        # View-only non-previewable binary: both preview & download denied
+        prev_bin = anon_client.get(
+            f"/api/drive/share/public/{bin_locked_token}/preview/"
+        )
+        self.assertEqual(prev_bin.status_code, status.HTTP_403_FORBIDDEN)
+        dl_bin = anon_client.get(
+            f"/api/drive/share/public/{bin_locked_token}/download/"
+        )
+        self.assertEqual(dl_bin.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(mock_dl_url.called)
+
+    @patch("drive.services.generate_download_url", return_value="https://s3.local/unlocked")
+    def test_password_protected_public_share_unlock_flow(self, _mock_dl_url):
+        sample_file = self._create_sample_file(name="secret.pdf")
+        create_res = self.client.post(
+            "/api/drive/share/public/",
+            {
+                "file_id": str(sample_file.id),
+                "password": "my-secret-password",
+                "allow_download": True,
+            },
+            format="json",
+        )
+        raw_token = create_res.data["token"]
+
+        anon_client = APIClient()
+
+        # Before unlock: hides file details
+        initial_res = anon_client.get(f"/api/drive/share/public/{raw_token}/")
+        self.assertEqual(initial_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(initial_res.data["requires_password"])
+        self.assertFalse(initial_res.data["unlocked"])
+        self.assertNotIn("file", initial_res.data)
+        self.assertNotIn("folders", initial_res.data)
+        self.assertNotIn("files", initial_res.data)
+
+        # Preview & download rejected before unlock
+        self.assertEqual(
+            anon_client.get(f"/api/drive/share/public/{raw_token}/preview/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            anon_client.get(f"/api/drive/share/public/{raw_token}/download/").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Wrong password rejected
+        bad_verify = anon_client.post(
+            f"/api/drive/share/public/{raw_token}/verify/",
+            {"password": "wrong"},
+            format="json",
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Correct password returns unlock_token and item payload
+        ok_verify = anon_client.post(
+            f"/api/drive/share/public/{raw_token}/verify/",
+            {"password": "my-secret-password"},
+            format="json",
+        )
+        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_verify.data["unlocked"])
+        self.assertEqual(ok_verify.data["file"]["name"], "secret.pdf")
+        unlock_token = ok_verify.data["unlock_token"]
+
+        headers = {"HTTP_X_SHARE_UNLOCK_TOKEN": unlock_token}
+        unlocked_detail = anon_client.get(
+            f"/api/drive/share/public/{raw_token}/", **headers
+        )
+        self.assertEqual(unlocked_detail.status_code, status.HTTP_200_OK)
+        self.assertTrue(unlocked_detail.data["unlocked"])
+        self.assertEqual(unlocked_detail.data["file"]["name"], "secret.pdf")
+
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{raw_token}/preview/", **headers
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{raw_token}/download/", **headers
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+    @patch("drive.services.generate_download_url", return_value="https://s3.local/nested")
+    @patch("drive.services.get_object_body")
+    def test_public_folder_share_navigation_isolation_and_zip_download(
+        self, mock_get_body, _mock_dl_url
+    ):
+        root = Folder.objects.get_or_create(
+            owner=self.user,
+            is_root=True,
+            defaults={"name": "My Drive", "parent": None},
+        )[0]
+        parent_private = Folder.objects.create(
+            owner=self.user, parent=root, name="PrivateParent"
+        )
+        sibling_private = Folder.objects.create(
+            owner=self.user, parent=parent_private, name="SiblingSecret"
+        )
+        shared_root = Folder.objects.create(
+            owner=self.user, parent=parent_private, name="ProjectDocs"
+        )
+        sub_docs = Folder.objects.create(
+            owner=self.user, parent=shared_root, name="Specs"
+        )
+        sub_empty = Folder.objects.create(
+            owner=self.user, parent=shared_root, name="EmptySub"
+        )
+        trashed_sub = Folder.objects.create(
+            owner=self.user,
+            parent=shared_root,
+            name="OldTrashed",
+            is_trashed=True,
+        )
+
+        f_root = FileObject.objects.create(
+            owner=self.user,
+            folder=shared_root,
+            original_name="readme.txt",
+            object_key="users/1/files/readme.txt",
+            mime_type="text/plain",
+            size=12,
+            status=FileObject.Status.COMPLETED,
+        )
+        f_sub = FileObject.objects.create(
+            owner=self.user,
+            folder=sub_docs,
+            original_name="design.txt",
+            object_key="users/1/files/design.txt",
+            mime_type="text/plain",
+            size=11,
+            status=FileObject.Status.COMPLETED,
+        )
+        FileObject.objects.create(
+            owner=self.user,
+            folder=shared_root,
+            original_name="deleted.txt",
+            object_key="users/1/files/deleted.txt",
+            mime_type="text/plain",
+            size=7,
+            is_trashed=True,
+            status=FileObject.Status.COMPLETED,
+        )
+        FileObject.objects.create(
+            owner=self.user,
+            folder=trashed_sub,
+            original_name="hidden.txt",
+            object_key="users/1/files/hidden.txt",
+            mime_type="text/plain",
+            size=6,
+            status=FileObject.Status.COMPLETED,
+        )
+
+        blob_map = {
+            "users/1/files/readme.txt": b"hello world!",
+            "users/1/files/design.txt": b"spec notes!",
+        }
+        mock_get_body.side_effect = lambda key: io.BytesIO(blob_map[key])
+
+        token_allowed = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(shared_root.id), "allow_download": True},
+            format="json",
+        ).data["token"]
+        token_no_dl = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(shared_root.id), "allow_download": False},
+            format="json",
+        ).data["token"]
+
+        anon_client = APIClient()
+
+        # Root shared folder listing
+        root_res = anon_client.get(f"/api/drive/share/public/{token_allowed}/")
+        self.assertEqual(root_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(root_res.data["item_type"], "folder")
+        self.assertEqual(
+            [c["name"] for c in root_res.data["breadcrumbs"]], ["ProjectDocs"]
+        )
+        self.assertEqual(
+            {f["name"] for f in root_res.data["folders"]}, {"Specs", "EmptySub"}
+        )
+        self.assertEqual([f["name"] for f in root_res.data["files"]], ["readme.txt"])
+
+        # Subfolder browsing keeps breadcrumbs scoped to ProjectDocs
+        sub_res = anon_client.get(
+            f"/api/drive/share/public/{token_allowed}/?folder_id={sub_docs.id}"
+        )
+        self.assertEqual(sub_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [c["name"] for c in sub_res.data["breadcrumbs"]], ["ProjectDocs", "Specs"]
+        )
+        self.assertEqual([f["name"] for f in sub_res.data["files"]], ["design.txt"])
+
+        # Sibling, parent, and trashed folders are inaccessible
+        for forbidden_id in (parent_private.id, sibling_private.id, trashed_sub.id):
+            self.assertEqual(
+                anon_client.get(
+                    f"/api/drive/share/public/{token_allowed}/?folder_id={forbidden_id}"
+                ).status_code,
+                status.HTTP_404_NOT_FOUND,
+            )
+
+        # Preview & download individual file inside nested subfolder
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{token_allowed}/preview/?file_id={f_sub.id}"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{token_allowed}/download/?file_id={f_sub.id}"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        # Full shared folder ZIP download
+        zip_res = anon_client.get(f"/api/drive/share/public/{token_allowed}/download/")
+        self.assertEqual(zip_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(zip_res["Content-Type"], "application/zip")
+        self.assertIn(".zip", zip_res["Content-Disposition"])
+
+        zip_bytes = b"".join(zip_res.streaming_content)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("ProjectDocs/readme.txt", names)
+            self.assertIn("ProjectDocs/Specs/design.txt", names)
+            self.assertIn("ProjectDocs/EmptySub/", names)
+            self.assertNotIn("ProjectDocs/deleted.txt", names)
+            self.assertNotIn("ProjectDocs/OldTrashed/hidden.txt", names)
+            self.assertEqual(zf.read("ProjectDocs/readme.txt"), b"hello world!")
+            self.assertEqual(zf.read("ProjectDocs/Specs/design.txt"), b"spec notes!")
+
+        # Subfolder ZIP download
+        sub_zip_res = anon_client.get(
+            f"/api/drive/share/public/{token_allowed}/download/?folder_id={sub_empty.id}"
+        )
+        self.assertEqual(sub_zip_res.status_code, status.HTTP_200_OK)
+        with zipfile.ZipFile(
+            io.BytesIO(b"".join(sub_zip_res.streaming_content)), "r"
+        ) as zf:
+            self.assertEqual(zf.namelist(), ["EmptySub/"])
+
+        # View-only shared folder blocks both ZIP download and individual file download
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{token_no_dl}/download/"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{token_no_dl}/download/?file_id={f_root.id}"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )

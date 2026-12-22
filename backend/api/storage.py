@@ -288,6 +288,36 @@ def get_object_metadata(object_key: str) -> dict:
         ) from exc
 
 
+def get_object_body(object_key: str):
+    """
+    Open and return the streaming body for an object stored in RustFS/S3.
+    Caller is responsible for closing the returned stream.
+    """
+
+    client = get_s3_client()
+
+    try:
+        response = client.get_object(
+            Bucket=get_bucket_name(),
+            Key=object_key,
+        )
+        return response["Body"]
+
+    except ClientError as exc:
+        error_code = exc.response.get(
+            "Error", {}
+        ).get("Code")
+
+        if error_code in {"404", "NoSuchKey", "NotFound"}:
+            raise ObjectNotFoundError(
+                "Object does not exist."
+            ) from exc
+
+        raise StorageError(
+            "Failed to retrieve object."
+        ) from exc
+
+
 def delete_object(object_key: str) -> None:
     """
     Delete an object from RustFS.

@@ -4,10 +4,14 @@ import logging
 import math
 import os
 import re
+import tempfile
+import zipfile
+from typing import BinaryIO
 from uuid import UUID
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core import signing
 from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
@@ -28,6 +32,7 @@ from api.storage import (
     generate_object_key,
     generate_part_upload_url,
     generate_upload_url,
+    get_object_body,
     get_object_metadata,
     list_uploaded_parts,
 )
@@ -55,6 +60,173 @@ SAFE_INLINE_MIME_TYPES = {
     "application/pdf",
     "text/plain",
 }
+
+PREVIEWABLE_OFFICE_EXTENSIONS = {
+    # Word & Rich Documents
+    "docx",
+    "doc",
+    "dotx",
+    "dot",
+    "rtf",
+    "odt",
+    "fodt",
+    "pages",
+    # Excel & Spreadsheets
+    "xlsx",
+    "xls",
+    "xlsm",
+    "xltx",
+    "ods",
+    "fods",
+    "numbers",
+    "csv",
+    "tsv",
+    # PowerPoint, Presentations & Visio
+    "pptx",
+    "ppt",
+    "ppsx",
+    "potx",
+    "odp",
+    "fodp",
+    "key",
+    "vsdx",
+    "vsdm",
+    # Email
+    "eml",
+    "emlx",
+    "msg",
+    # Markdown, Text & Diagrams
+    "txt",
+    "md",
+    "markdown",
+    "mmd",
+    "mermaid",
+    "puml",
+    "plantuml",
+    "gv",
+    "svg",
+    "svgz",
+    # Code & Structured Config
+    "js",
+    "jsx",
+    "ts",
+    "tsx",
+    "py",
+    "json",
+    "yaml",
+    "yml",
+    "toml",
+    "xml",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sql",
+    "sh",
+    "bash",
+    "go",
+    "rs",
+    "java",
+    "c",
+    "cpp",
+    "h",
+    "hpp",
+    "cs",
+    "php",
+    "rb",
+    "kt",
+    "swift",
+    "log",
+    "ini",
+}
+
+PREVIEWABLE_OFFICE_MIMES = {
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/msword",
+    "application/rtf",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "text/csv",
+    "text/tab-separated-values",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/vnd.visio",
+    "message/rfc822",
+    "text/plain",
+    "text/markdown",
+    "application/json",
+    "application/xml",
+    "text/xml",
+}
+
+ALREADY_COMPRESSED_EXTENSIONS = {
+    "jpg",
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "mp4",
+    "webm",
+    "mp3",
+    "ogg",
+    "zip",
+    "rar",
+    "7z",
+    "gz",
+    "bz2",
+    "xz",
+    "pdf",
+    "docx",
+    "xlsx",
+    "pptx",
+}
+
+ZIP_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
+
+def is_file_previewable(file_obj: FileObject) -> bool:
+    mime = (file_obj.mime_type or "").lower()
+    if mime in SAFE_INLINE_MIME_TYPES or mime in PREVIEWABLE_OFFICE_MIMES:
+        return True
+    ext = extract_safe_extension(file_obj.original_name).lstrip(".")
+    return ext in PREVIEWABLE_OFFICE_EXTENSIONS
+
+
+def _sanitize_zip_segment(name: str, fallback: str = "item") -> str:
+    cleaned = re.sub(r'[\x00-\x1f\x7f\\/]+', "_", (name or "")).strip()
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned
+
+
+def _deduplicate_zip_path(
+    rel_path: str,
+    used_lower: set[str],
+    *,
+    is_dir: bool = False,
+) -> str:
+    if rel_path.lower() not in used_lower:
+        used_lower.add(rel_path.lower())
+        return rel_path
+
+    if is_dir:
+        base = rel_path
+        ext = ""
+    else:
+        parent, _, leaf = rel_path.rpartition("/")
+        base_leaf, ext = split_base_and_ext(leaf)
+        base = f"{parent}/{base_leaf}" if parent else base_leaf
+
+    counter = 1
+    while True:
+        candidate = f"{base} ({counter}){ext}"
+        if candidate.lower() not in used_lower:
+            used_lower.add(candidate.lower())
+            return candidate
+        counter += 1
 
 
 def validate_item_name(raw_name: str, *, label: str = "Name") -> str:
@@ -1075,6 +1247,9 @@ def _safe_delete_object(object_key: str) -> None:
 
 
 class DrivePublicShareService:
+    UNLOCK_TOKEN_SALT = "dropspace-public-share-unlock"
+    UNLOCK_TOKEN_MAX_AGE = 3600
+
     @staticmethod
     @transaction.atomic
     def create_link(
@@ -1084,6 +1259,7 @@ class DrivePublicShareService:
         shared_file_id: UUID | None = None,
         password: str | None = None,
         expires_in: timedelta | None = None,
+        allow_download: bool = True,
     ) -> ShareLink:
         if bool(shared_folder_id) == bool(shared_file_id):
             raise ValidationError("Provide either a folder or a file, not both.")
@@ -1125,6 +1301,7 @@ class DrivePublicShareService:
             token_encrypted=token_encrypted,
             password=hashed_password,
             expires_at=expires_at,
+            allow_download=allow_download,
         )
         shared_link._raw_token = raw_token
 
@@ -1166,4 +1343,350 @@ class DrivePublicShareService:
         )
         if link is None or not link.is_active:
             raise NotFound("Share link not found or no longer active.")
+        if (
+            link.shared_file_id
+            and link.shared_file.status != FileObject.Status.COMPLETED
+        ):
+            raise NotFound("Share link not found or no longer active.")
         return link
+
+    @classmethod
+    def create_unlock_token(cls, shared_link: ShareLink) -> str:
+        return signing.dumps(
+            {
+                "link_id": str(shared_link.pk),
+                "pw": (shared_link.password or "")[:16],
+            },
+            salt=cls.UNLOCK_TOKEN_SALT,
+        )
+
+    @classmethod
+    def is_unlocked(
+        cls,
+        shared_link: ShareLink,
+        unlock_token: str | None,
+    ) -> bool:
+        if not shared_link.is_password_protected:
+            return True
+        if not unlock_token:
+            return False
+        try:
+            payload = signing.loads(
+                unlock_token,
+                salt=cls.UNLOCK_TOKEN_SALT,
+                max_age=cls.UNLOCK_TOKEN_MAX_AGE,
+            )
+        except (signing.BadSignature, signing.SignatureExpired):
+            return False
+        return (
+            payload.get("link_id") == str(shared_link.pk)
+            and payload.get("pw") == (shared_link.password or "")[:16]
+        )
+
+    @classmethod
+    def verify_password(cls, shared_link: ShareLink, raw_password: str) -> str:
+        if not shared_link.is_password_protected:
+            return cls.create_unlock_token(shared_link)
+        if not check_password(raw_password, shared_link.password):
+            raise PermissionDenied("Incorrect password.")
+        return cls.create_unlock_token(shared_link)
+
+    @classmethod
+    def require_unlocked(
+        cls,
+        shared_link: ShareLink,
+        unlock_token: str | None,
+    ) -> None:
+        if not cls.is_unlocked(shared_link, unlock_token):
+            raise PermissionDenied(
+                {
+                    "detail": "Password required to access this shared item.",
+                    "code": "password_required",
+                }
+            )
+
+    @staticmethod
+    def _collect_active_descendant_folders(root_folder: Folder) -> dict[UUID, Folder]:
+        active: dict[UUID, Folder] = {root_folder.pk: root_folder}
+        frontier: list[UUID] = [root_folder.pk]
+
+        while frontier:
+            children = list(
+                Folder.objects.filter(
+                    owner_id=root_folder.owner_id,
+                    parent_id__in=frontier,
+                    is_trashed=False,
+                ).order_by("name")
+            )
+            next_frontier: list[UUID] = []
+            for child in children:
+                if child.pk not in active:
+                    active[child.pk] = child
+                    next_frontier.append(child.pk)
+            frontier = next_frontier
+
+        return active
+
+    @classmethod
+    def resolve_shared_folder(
+        cls,
+        shared_link: ShareLink,
+        folder_id: str | UUID | None = None,
+    ) -> Folder:
+        if not shared_link.shared_folder_id:
+            raise NotFound("This share link does not reference a folder.")
+        root_folder = shared_link.shared_folder
+        if not folder_id:
+            return root_folder
+        try:
+            target_uuid = UUID(str(folder_id))
+        except (ValueError, TypeError) as exc:
+            raise NotFound("Folder not found.") from exc
+        if target_uuid == root_folder.pk:
+            return root_folder
+        active_folders = cls._collect_active_descendant_folders(root_folder)
+        target = active_folders.get(target_uuid)
+        if target is None:
+            raise NotFound("Folder not found.")
+        return target
+
+    @staticmethod
+    def get_shared_breadcrumbs(
+        root_folder: Folder,
+        current_folder: Folder,
+    ) -> list[dict]:
+        crumbs: list[dict] = []
+        node: Folder | None = current_folder
+        seen: set[UUID] = set()
+
+        while node is not None and node.pk not in seen:
+            seen.add(node.pk)
+            crumbs.append(
+                {
+                    "id": str(node.pk),
+                    "name": node.name,
+                    "is_root": node.pk == root_folder.pk,
+                }
+            )
+            if node.pk == root_folder.pk:
+                break
+            node = node.parent
+
+        crumbs.reverse()
+        return crumbs
+
+    @classmethod
+    def resolve_shared_file(
+        cls,
+        shared_link: ShareLink,
+        file_id: str | UUID | None = None,
+    ) -> FileObject:
+        if shared_link.shared_file_id:
+            if file_id is not None and str(file_id) != "":
+                try:
+                    requested_uuid = UUID(str(file_id))
+                except (ValueError, TypeError) as exc:
+                    raise NotFound("File not found.") from exc
+                if requested_uuid != shared_link.shared_file_id:
+                    raise NotFound("File not found.")
+            file_obj = shared_link.shared_file
+            if (
+                file_obj.is_trashed
+                or file_obj.status != FileObject.Status.COMPLETED
+            ):
+                raise NotFound("File not found.")
+            return file_obj
+
+        if not shared_link.shared_folder_id:
+            raise NotFound("File not found.")
+        if not file_id:
+            raise NotFound("File not found.")
+        try:
+            file_uuid = UUID(str(file_id))
+        except (ValueError, TypeError) as exc:
+            raise NotFound("File not found.") from exc
+
+        active_folder_ids = list(
+            cls._collect_active_descendant_folders(shared_link.shared_folder).keys()
+        )
+        file_obj = FileObject.objects.filter(
+            pk=file_uuid,
+            owner_id=shared_link.created_by_id,
+            folder_id__in=active_folder_ids,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+        ).first()
+        if file_obj is None:
+            raise NotFound("File not found.")
+        return file_obj
+
+    @classmethod
+    def build_public_preview_url(
+        cls,
+        shared_link: ShareLink,
+        *,
+        file_id: str | UUID | None = None,
+        inline: bool = True,
+    ) -> dict:
+        file_obj = cls.resolve_shared_file(shared_link, file_id)
+        if not shared_link.allow_download and not is_file_previewable(file_obj):
+            raise PermissionDenied(
+                "This file cannot be previewed and downloads are disabled for this share link."
+            )
+
+        allow_inline = bool(inline and file_obj.mime_type in SAFE_INLINE_MIME_TYPES)
+        safe_content_type = (
+            file_obj.mime_type if allow_inline else "application/octet-stream"
+        )
+        url = generate_download_url(
+            file_obj.object_key,
+            expires_in=300,
+            download_filename=file_obj.original_name,
+            inline=allow_inline,
+            response_content_type=file_obj.mime_type if allow_inline else None,
+        )
+        return {
+            "url": url,
+            "filename": file_obj.original_name,
+            "mime_type": safe_content_type,
+            "inline": allow_inline,
+            "expires_in": 300,
+        }
+
+    @classmethod
+    def build_public_file_download_url(
+        cls,
+        shared_link: ShareLink,
+        *,
+        file_id: str | UUID | None = None,
+    ) -> dict:
+        if not shared_link.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share link.")
+
+        file_obj = cls.resolve_shared_file(shared_link, file_id)
+        url = generate_download_url(
+            file_obj.object_key,
+            expires_in=900,
+            download_filename=file_obj.original_name,
+            inline=False,
+            response_content_type=None,
+        )
+        return {
+            "url": url,
+            "filename": file_obj.original_name,
+            "mime_type": "application/octet-stream",
+            "inline": False,
+            "expires_in": 900,
+        }
+
+    @classmethod
+    def build_shared_folder_zip(
+        cls,
+        shared_link: ShareLink,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> tuple[BinaryIO, str, int]:
+        if not shared_link.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share link.")
+
+        target_folder = cls.resolve_shared_folder(shared_link, folder_id)
+        active_folders = cls._collect_active_descendant_folders(target_folder)
+        folder_ids = list(active_folders.keys())
+
+        files = list(
+            FileObject.objects.filter(
+                owner_id=shared_link.created_by_id,
+                folder_id__in=folder_ids,
+                status=FileObject.Status.COMPLETED,
+                is_trashed=False,
+            ).order_by("folder_id", "original_name")
+        )
+
+        max_zip_bytes = int(
+            getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)
+        )
+        total_bytes = sum(int(f.size or 0) for f in files)
+        if total_bytes > max_zip_bytes:
+            raise ValidationError(
+                {
+                    "detail": (
+                        "Folder exceeds the maximum size for ZIP download. "
+                        "Please download files individually."
+                    )
+                }
+            )
+
+        root_segment = _sanitize_zip_segment(target_folder.name, fallback="folder")
+
+        folder_rel_paths: dict[UUID, str] = {target_folder.pk: root_segment}
+        used_dir_paths: set[str] = {root_segment.lower()}
+
+        # Build relative paths level-by-level in BFS order guaranteed by dict insertion order
+        for fid, folder_obj in active_folders.items():
+            if fid == target_folder.pk:
+                continue
+            parent_path = folder_rel_paths.get(folder_obj.parent_id, root_segment)
+            seg = _sanitize_zip_segment(folder_obj.name, fallback="folder")
+            rel_dir = _deduplicate_zip_path(
+                f"{parent_path}/{seg}",
+                used_dir_paths,
+                is_dir=True,
+            )
+            folder_rel_paths[fid] = rel_dir
+
+        non_empty_folder_ids: set[UUID] = set()
+        for f in files:
+            curr_id: UUID | None = f.folder_id
+            while curr_id is not None and curr_id not in non_empty_folder_ids:
+                non_empty_folder_ids.add(curr_id)
+                if curr_id == target_folder.pk:
+                    break
+                curr_folder = active_folders.get(curr_id)
+                curr_id = curr_folder.parent_id if curr_folder else None
+
+        tmp = tempfile.TemporaryFile()
+        try:
+            used_file_paths: set[str] = set()
+            with zipfile.ZipFile(tmp, mode="w", allowZip64=True) as zf:
+                # Preserve the root folder entry if completely empty, and any empty subfolders
+                for fid, rel_dir in folder_rel_paths.items():
+                    if fid not in non_empty_folder_ids:
+                        zf.writestr(f"{rel_dir}/", b"")
+
+                for file_obj in files:
+                    dir_path = folder_rel_paths.get(file_obj.folder_id, root_segment)
+                    leaf = _sanitize_zip_segment(
+                        file_obj.original_name, fallback="file"
+                    )
+                    arcname = _deduplicate_zip_path(
+                        f"{dir_path}/{leaf}",
+                        used_file_paths,
+                        is_dir=False,
+                    )
+                    ext = extract_safe_extension(file_obj.original_name).lstrip(".")
+                    compress_type = (
+                        zipfile.ZIP_STORED
+                        if ext in ALREADY_COMPRESSED_EXTENSIONS
+                        else zipfile.ZIP_DEFLATED
+                    )
+                    zinfo = zipfile.ZipInfo(filename=arcname)
+                    zinfo.compress_type = compress_type
+                    body = get_object_body(file_obj.object_key)
+                    try:
+                        with zf.open(zinfo, mode="w") as dest:
+                            while True:
+                                chunk = body.read(ZIP_CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                dest.write(chunk)
+                    finally:
+                        close_fn = getattr(body, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+
+            size = tmp.tell()
+            tmp.seek(0)
+            return tmp, f"{root_segment}.zip", size
+        except Exception:
+            tmp.close()
+            raise

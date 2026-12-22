@@ -15,6 +15,7 @@ import SharedWithMe from "./pages/SharedWithMe";
 import Recents from "./pages/Recents";
 import Starred from "./pages/Starred";
 import Trash from "./pages/Trash";
+import PublicSharedItem from "./pages/PublicSharedItem";
 const router = createBrowserRouter([
   {
     Component: ProtectedLayout,
@@ -61,6 +62,10 @@ const router = createBrowserRouter([
         Component: VerifyEmail,
       }
     ],
+  },
+  {
+    path: "/shared/:token",
+    Component: PublicSharedItem,
   },
   {
     Component: GuestLayout,

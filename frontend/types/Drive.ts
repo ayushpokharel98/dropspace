@@ -142,6 +142,7 @@ export interface SharePublicPayload {
   file_id?: string | null;
   password?: string | null;
   expires_in?: number | null;
+  allow_download?: boolean;
 }
 
 export interface ShareUserPayload {
@@ -155,6 +156,56 @@ export interface ShareUserPayload {
 
 export type ShareItemPayload = SharePublicPayload | ShareUserPayload;
 
+export interface PublicShareLink {
+  id: string;
+  shared_by: string;
+  shared_by_profile_picture: string | null;
+  shared_folder: string | null;
+  shared_file: string | null;
+  item_type: "folder" | "file";
+  is_active: boolean;
+  is_password_protected: boolean;
+  allow_download: boolean;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface PublicSharedFolder {
+  id: string;
+  name: string;
+  parent_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicSharedFile {
+  id: string;
+  name: string;
+  original_name: string;
+  folder_id: string;
+  mime_type: string;
+  size: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicShareDetailResponse {
+  link: PublicShareLink;
+  item_type: "folder" | "file";
+  requires_password: boolean;
+  unlocked: boolean;
+  file?: PublicSharedFile;
+  root_folder?: PublicSharedFolder;
+  folder?: PublicSharedFolder;
+  breadcrumbs?: BreadcrumbItem[];
+  folders?: PublicSharedFolder[];
+  files?: PublicSharedFile[];
+}
+
+export interface PublicShareVerifyResponse extends PublicShareDetailResponse {
+  unlock_token: string;
+}
+
 export interface OwnerShareLink {
   id: string;
   token: string | null;
@@ -162,8 +213,10 @@ export interface OwnerShareLink {
   shared_by_profile_picture: string | null;
   shared_folder: string | null;
   shared_file: string | null;
+  item_type?: "folder" | "file";
   is_active: boolean;
   is_password_protected: boolean;
+  allow_download: boolean;
   expires_at: string | null;
   revoked_at: string | null;
   created_at: string;

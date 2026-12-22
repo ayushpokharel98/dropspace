@@ -1,4 +1,4 @@
-import { apiFetch } from "./api";
+import { apiFetch, publicApiFetch } from "./api";
 import type {
   DownloadUrlResponse,
   DriveFile,
@@ -6,6 +6,8 @@ import type {
   FolderContentsResponse,
   InitiateUploadResponse,
   OwnerShareLink,
+  PublicShareDetailResponse,
+  PublicShareVerifyResponse,
   RecentsResponse,
   SearchDriveResponse,
   ShareItemPayload,
@@ -242,4 +244,84 @@ export async function shareDriveItem(
     token: rawToken,
     link: response.link,
   };
+}
+
+// ------------------------------------------------------------------
+// Public Share Link APIs (anonymous or signed-in)
+// ------------------------------------------------------------------
+
+function buildUnlockHeaders(unlockToken?: string | null): Record<string, string> | undefined {
+  return unlockToken ? { "X-Share-Unlock-Token": unlockToken } : undefined;
+}
+
+export async function getPublicShareItem(
+  token: string,
+  options?: { folderId?: string; unlockToken?: string | null },
+): Promise<PublicShareDetailResponse> {
+  return publicApiFetch<PublicShareDetailResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/`,
+    {
+      params: options?.folderId ? { folder_id: options.folderId } : undefined,
+      headers: buildUnlockHeaders(options?.unlockToken),
+    },
+  );
+}
+
+export async function verifyPublicSharePassword(
+  token: string,
+  password: string,
+  options?: { folderId?: string },
+): Promise<PublicShareVerifyResponse> {
+  return publicApiFetch<PublicShareVerifyResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/verify/`,
+    {
+      method: "POST",
+      data: { password },
+      params: options?.folderId ? { folder_id: options.folderId } : undefined,
+    },
+  );
+}
+
+export async function getPublicSharePreviewUrl(
+  token: string,
+  options?: { fileId?: string; inline?: boolean; unlockToken?: string | null },
+): Promise<DownloadUrlResponse> {
+  const params: Record<string, string> = {};
+  if (options?.fileId) params.file_id = options.fileId;
+  if (options?.inline !== undefined) params.inline = options.inline ? "1" : "0";
+
+  return publicApiFetch<DownloadUrlResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/preview/`,
+    {
+      params: Object.keys(params).length > 0 ? params : undefined,
+      headers: buildUnlockHeaders(options?.unlockToken),
+    },
+  );
+}
+
+export async function getPublicShareFileDownloadUrl(
+  token: string,
+  options?: { fileId?: string; unlockToken?: string | null },
+): Promise<DownloadUrlResponse> {
+  return publicApiFetch<DownloadUrlResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/download/`,
+    {
+      params: options?.fileId ? { file_id: options.fileId } : undefined,
+      headers: buildUnlockHeaders(options?.unlockToken),
+    },
+  );
+}
+
+export async function downloadPublicShareFolderZip(
+  token: string,
+  options?: { folderId?: string; unlockToken?: string | null },
+): Promise<Blob> {
+  return publicApiFetch<Blob>(
+    `/drive/share/public/${encodeURIComponent(token)}/download/`,
+    {
+      params: options?.folderId ? { folder_id: options.folderId } : undefined,
+      headers: buildUnlockHeaders(options?.unlockToken),
+      responseType: "blob",
+    },
+  );
 }

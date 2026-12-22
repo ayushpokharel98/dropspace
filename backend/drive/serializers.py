@@ -106,6 +106,40 @@ class CompleteUploadSerializer(serializers.Serializer):
     parts = CompletedPartItemSerializer(many=True, required=False, default=list)
 
 
+class PublicSharedFolderSerializer(serializers.ModelSerializer):
+    parent_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = Folder
+        fields = [
+            "id",
+            "name",
+            "parent_id",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class PublicSharedFileSerializer(serializers.ModelSerializer):
+    name = serializers.CharField(source="original_name", read_only=True)
+    folder_id = serializers.UUIDField(read_only=True)
+
+    class Meta:
+        model = FileObject
+        fields = [
+            "id",
+            "name",
+            "original_name",
+            "folder_id",
+            "mime_type",
+            "size",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
 class PublicShareLinkSerializer(serializers.ModelSerializer):
     shared_by = serializers.CharField(
         source="created_by.username",
@@ -114,6 +148,7 @@ class PublicShareLinkSerializer(serializers.ModelSerializer):
     shared_by_profile_picture = serializers.SerializerMethodField()
     is_active = serializers.BooleanField(read_only=True)
     is_password_protected = serializers.BooleanField(read_only=True)
+    item_type = serializers.SerializerMethodField()
 
     class Meta:
         model = ShareLink
@@ -123,12 +158,17 @@ class PublicShareLinkSerializer(serializers.ModelSerializer):
             "shared_by_profile_picture",
             "shared_folder",
             "shared_file",
+            "item_type",
             "is_active",
             "is_password_protected",
+            "allow_download",
             "expires_at",
             "created_at",
         ]
         read_only_fields = fields
+
+    def get_item_type(self, obj) -> str:
+        return "folder" if obj.shared_folder_id else "file"
 
     def get_shared_by_profile_picture(self, obj):
         if not obj.created_by.profile_picture_key:
@@ -155,8 +195,10 @@ class OwnerShareLinkSerializer(PublicShareLinkSerializer):
             "shared_by_profile_picture",
             "shared_folder",
             "shared_file",
+            "item_type",
             "is_active",
             "is_password_protected",
+            "allow_download",
             "expires_at",
             "revoked_at",
             "created_at",
@@ -199,6 +241,11 @@ class CreatePublicLinkSerializer(serializers.Serializer):
         allow_null=True,
         min_value=1,
     )
+
+    allow_download = serializers.BooleanField(
+        required=False,
+        default=True,
+    )
     
     def validate_password(self, value):
             if value is None or value == "":
@@ -219,3 +266,12 @@ class CreatePublicLinkSerializer(serializers.Serializer):
             )
 
         return attrs
+
+
+class VerifyPublicLinkPasswordSerializer(serializers.Serializer):
+    password = serializers.CharField(
+        required=True,
+        allow_blank=False,
+        trim_whitespace=False,
+        max_length=128,
+    )

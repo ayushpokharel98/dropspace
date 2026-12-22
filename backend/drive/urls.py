@@ -22,6 +22,9 @@ from drive.views import (
     UploadPartUrlsView,
     CreatePublicLinkView,
     PublicShareLinkDetailView,
+    PublicShareLinkVerifyView,
+    PublicShareLinkPreviewView,
+    PublicShareLinkDownloadView,
 )
 
 urlpatterns = [
@@ -101,5 +104,20 @@ urlpatterns = [
         "share/public/<str:raw_token>/",
         PublicShareLinkDetailView.as_view(),
         name="share_public_link_detail",
+    ),
+    path(
+        "share/public/<str:raw_token>/verify/",
+        PublicShareLinkVerifyView.as_view(),
+        name="share_public_link_verify",
+    ),
+    path(
+        "share/public/<str:raw_token>/preview/",
+        PublicShareLinkPreviewView.as_view(),
+        name="share_public_link_preview",
+    ),
+    path(
+        "share/public/<str:raw_token>/download/",
+        PublicShareLinkDownloadView.as_view(),
+        name="share_public_link_download",
     ),
 ]

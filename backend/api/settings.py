@@ -52,11 +52,22 @@ INSTALLED_APPS = [
     'drive',
 ]
 
+from corsheaders.defaults import default_headers
+
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:5173",
 ]
 
 CORS_ALLOW_CREDENTIALS = True
+
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    "x-share-unlock-token",
+]
+
+CORS_EXPOSE_HEADERS = [
+    "Content-Disposition",
+]
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
@@ -240,6 +251,9 @@ DRIVE_DEFAULT_PART_SIZE_BYTES = int(
 )  # 5 MiB minimum S3 part size
 DRIVE_STALE_UPLOAD_HOURS = int(os.environ.get("DRIVE_STALE_UPLOAD_HOURS", "24"))
 DRIVE_TRASH_RETENTION_DAYS = int(os.environ.get("DRIVE_TRASH_RETENTION_DAYS", "30"))
+DRIVE_MAX_ZIP_DOWNLOAD_BYTES = int(
+    os.environ.get("DRIVE_MAX_ZIP_DOWNLOAD_BYTES", str(500 * 1024 * 1024))
+)
 SHARE_LINK_ENCRYPTION_KEY = os.environ.get("SHARE_LINK_ENCRYPTION_KEY", "")
 
 CELERY_BEAT_SCHEDULE = {

@@ -29,6 +29,7 @@ import { getFolderTree, getOwnerShareLinks } from "../../../services/DriveServic
 import { getFilePreviewKind } from "../../../services/fileUtils";
 import type {
   DriveFolder,
+  OwnerShareLink,
   ShareItemPayload,
   ShareItemResponse,
   ShareMode,
@@ -560,7 +561,8 @@ interface FilePreviewModalProps {
   filename: string;
   mimeType: string;
   previewUrl: string | null;
-  onDownload: () => void;
+  onDownload?: () => void;
+  allowDownload?: boolean;
   onClose: () => void;
 }
 
@@ -570,10 +572,15 @@ export const FilePreviewModal = ({
   mimeType,
   previewUrl,
   onDownload,
+  allowDownload = true,
   onClose,
 }: FilePreviewModalProps) => {
   const previewKind = getFilePreviewKind(filename, mimeType);
   const isWidePreview = previewKind === "office" || previewKind === "pdf";
+  const resolvedPdfUrl =
+    previewUrl && !allowDownload && !previewUrl.includes("#")
+      ? `${previewUrl}#toolbar=0&navpanes=0`
+      : previewUrl;
 
   return (
     <ModalShell
@@ -594,19 +601,29 @@ export const FilePreviewModal = ({
             <img
               src={previewUrl}
               alt={filename}
+              draggable={allowDownload}
+              onContextMenu={!allowDownload ? (e) => e.preventDefault() : undefined}
               className="max-h-[66vh] w-auto rounded-lg object-contain"
             />
           ) : previewKind === "video" ? (
             <video
               src={previewUrl}
               controls
+              controlsList={!allowDownload ? "nodownload" : undefined}
+              onContextMenu={!allowDownload ? (e) => e.preventDefault() : undefined}
               className="max-h-[66vh] w-full rounded-lg"
             />
           ) : previewKind === "audio" ? (
-            <audio src={previewUrl} controls className="w-full max-w-md" />
+            <audio
+              src={previewUrl}
+              controls
+              controlsList={!allowDownload ? "nodownload" : undefined}
+              onContextMenu={!allowDownload ? (e) => e.preventDefault() : undefined}
+              className="w-full max-w-md"
+            />
           ) : previewKind === "pdf" ? (
             <iframe
-              src={previewUrl}
+              src={resolvedPdfUrl ?? previewUrl}
               title={filename}
               sandbox="allow-same-origin"
               className="h-[68vh] w-full rounded-lg border-0"
@@ -623,6 +640,7 @@ export const FilePreviewModal = ({
               <LazyOfficeDocPreview
                 url={previewUrl}
                 filename={filename}
+                allowDownload={allowDownload}
                 onDownload={onDownload}
               />
             </Suspense>
@@ -633,15 +651,22 @@ export const FilePreviewModal = ({
           )}
         </div>
 
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onDownload}
-            className="inline-flex items-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-4 py-2 text-sm font-semibold text-white shadow-md hover:brightness-110"
-          >
-            <Download className="size-4" />
-            Download
-          </button>
+        <div className="flex items-center justify-end gap-2">
+          {allowDownload && onDownload ? (
+            <button
+              type="button"
+              onClick={onDownload}
+              className="inline-flex items-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-4 py-2 text-sm font-semibold text-white shadow-md hover:brightness-110"
+            >
+              <Download className="size-4" />
+              Download
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-muted">
+              <Eye className="size-3.5" />
+              View only — downloads disabled
+            </span>
+          )}
         </div>
       </div>
     </ModalShell>
@@ -686,9 +711,11 @@ export const ShareItemModal = ({
   const [expiryPreset, setExpiryPreset] = useState<string>("");
   const [customDuration, setCustomDuration] = useState<string>("1");
   const [customUnit, setCustomUnit] = useState<ExpiryUnit>("days");
+  const [allowDownload, setAllowDownload] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [activeLink, setActiveLink] = useState<OwnerShareLink | null>(null);
   const [copied, setCopied] = useState(false);
   const [creatingNew, setCreatingNew] = useState(false);
 
@@ -704,6 +731,7 @@ export const ShareItemModal = ({
         const existing = res.links.find((link) => link.is_active && link.token);
         if (existing?.token) {
           setShareUrl(`${window.location.origin}/shared/${existing.token}`);
+          setActiveLink(existing);
           setCopied(false);
         }
       })
@@ -720,6 +748,7 @@ export const ShareItemModal = ({
     setMode(nextMode);
     setError("");
     setShareUrl(null);
+    setActiveLink(null);
     setCopied(false);
     setCreatingNew(false);
   };
@@ -781,7 +810,7 @@ export const ShareItemModal = ({
 
     const payload: ShareItemPayload =
       mode === "public"
-        ? { mode: "public", ...baseTarget }
+        ? { mode: "public", ...baseTarget, allow_download: allowDownload }
         : { mode: "user", recipient: trimmedRecipient, ...baseTarget };
 
     setBusy(true);
@@ -794,6 +823,7 @@ export const ShareItemModal = ({
       if (res.share_url) {
         setCreatingNew(false);
         setShareUrl(res.share_url);
+        setActiveLink(res.link ?? null);
         setCopied(false);
       } else {
         onClose();
@@ -888,6 +918,42 @@ export const ShareItemModal = ({
               </div>
             </div>
 
+            {activeLink && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                    activeLink.allow_download
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  {activeLink.allow_download ? (
+                    <>
+                      <Download className="size-3" />
+                      Downloads allowed
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="size-3" />
+                      View only
+                    </>
+                  )}
+                </span>
+                {activeLink.is_password_protected && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-muted">
+                    <Lock className="size-3" />
+                    Password protected
+                  </span>
+                )}
+                {activeLink.expires_at && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-muted">
+                    <Clock className="size-3" />
+                    Expires {new Date(activeLink.expires_at).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+            )}
+
             {error && <p className="text-xs text-red-500">{error}</p>}
 
             <div className="flex justify-between gap-2 pt-1">
@@ -896,6 +962,7 @@ export const ShareItemModal = ({
                 onClick={() => {
                   setCreatingNew(true);
                   setShareUrl(null);
+                  setActiveLink(null);
                   setCopied(false);
                   setError("");
                 }}
@@ -1020,6 +1087,30 @@ export const ShareItemModal = ({
                 </div>
               )}
             </div>
+
+            {mode === "public" && (
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-surface p-3 transition hover:border-accent/40">
+                <input
+                  type="checkbox"
+                  checked={allowDownload}
+                  onChange={(e) => setAllowDownload(e.target.checked)}
+                  className="mt-0.5 size-4 shrink-0 rounded accent-blue-600"
+                />
+                <span className="min-w-0">
+                  <span className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                    <Download className="size-3.5 text-accent" />
+                    Allow downloads
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-ink-muted">
+                    {allowDownload
+                      ? itemType === "folder"
+                        ? "Visitors can preview files and download this folder as a .zip archive."
+                        : "Visitors can preview and download this file."
+                      : "View only — visitors can preview supported files but cannot download."}
+                  </span>
+                </span>
+              </label>
+            )}
 
             {error && <p className="text-xs text-red-500">{error}</p>}
 
