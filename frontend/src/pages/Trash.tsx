@@ -13,7 +13,7 @@ import {
   restoreFile,
   restoreFolder,
 } from "../../services/DriveService";
-import { formatShortDate, getFileSize } from "../../services/fileUtils";
+import { formatShortDate, getFileSize, mergeUniqueById } from "../../services/fileUtils";
 import type { DriveFile, DriveFolder } from "../../types/Drive";
 import { getFileTypeVisual } from "../../services/fileTypeVisual";
 import { ConfirmDangerModal } from "../components/drive/DriveModals";
@@ -32,6 +32,12 @@ const Trash = () => {
 
   const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [files, setFiles] = useState<DriveFile[]>([]);
+  const [foldersCursor, setFoldersCursor] = useState<string | null>(null);
+  const [foldersHasMore, setFoldersHasMore] = useState(false);
+  const [loadingMoreFolders, setLoadingMoreFolders] = useState(false);
+  const [filesCursor, setFilesCursor] = useState<string | null>(null);
+  const [filesHasMore, setFilesHasMore] = useState(false);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [retentionDays, setRetentionDays] = useState(30);
   const [loading, setLoading] = useState(true);
   const [confirmTarget, setConfirmTarget] = useState<DeleteConfirmTarget>(null);
@@ -42,6 +48,10 @@ const Trash = () => {
       const res = await getTrashItems();
       setFolders(res.folders);
       setFiles(res.files);
+      setFoldersCursor(res.pagination.folders.next_cursor);
+      setFoldersHasMore(res.pagination.folders.has_more);
+      setFilesCursor(res.pagination.files.next_cursor);
+      setFilesHasMore(res.pagination.files.has_more);
       setRetentionDays(res.retention_days);
       setStorage(res.storage);
     } catch {
@@ -50,6 +60,42 @@ const Trash = () => {
       setLoading(false);
     }
   }, [setStorage, showError]);
+
+  const handleLoadMoreFolders = useCallback(async () => {
+    if (!foldersCursor || loadingMoreFolders) return;
+    setLoadingMoreFolders(true);
+    try {
+      const res = await getTrashItems({
+        target: "folders",
+        folders_cursor: foldersCursor,
+      });
+      setFolders((prev) => mergeUniqueById(prev, res.folders));
+      setFoldersCursor(res.pagination.folders.next_cursor);
+      setFoldersHasMore(res.pagination.folders.has_more);
+    } catch {
+      showError("Failed to load more trashed folders.");
+    } finally {
+      setLoadingMoreFolders(false);
+    }
+  }, [foldersCursor, loadingMoreFolders, showError]);
+
+  const handleLoadMoreFiles = useCallback(async () => {
+    if (!filesCursor || loadingMoreFiles) return;
+    setLoadingMoreFiles(true);
+    try {
+      const res = await getTrashItems({
+        target: "files",
+        files_cursor: filesCursor,
+      });
+      setFiles((prev) => mergeUniqueById(prev, res.files));
+      setFilesCursor(res.pagination.files.next_cursor);
+      setFilesHasMore(res.pagination.files.has_more);
+    } catch {
+      showError("Failed to load more trashed files.");
+    } finally {
+      setLoadingMoreFiles(false);
+    }
+  }, [filesCursor, loadingMoreFiles, showError]);
 
   useEffect(() => {
     void loadTrash();
@@ -224,6 +270,33 @@ const Trash = () => {
               );
             })}
           </div>
+        </div>
+      )}
+
+      {(foldersHasMore || filesHasMore) && (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          {foldersHasMore && (
+            <button
+              type="button"
+              onClick={() => void handleLoadMoreFolders()}
+              disabled={loadingMoreFolders}
+              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+            >
+              {loadingMoreFolders && <Loader2 className="size-3.5 animate-spin" />}
+              Load more trashed folders
+            </button>
+          )}
+          {filesHasMore && (
+            <button
+              type="button"
+              onClick={() => void handleLoadMoreFiles()}
+              disabled={loadingMoreFiles}
+              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+            >
+              {loadingMoreFiles && <Loader2 className="size-3.5 animate-spin" />}
+              Load more trashed files
+            </button>
+          )}
         </div>
       )}
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2, Star } from "lucide-react";
 import { getStarredItems } from "../../services/DriveService";
+import { mergeUniqueById } from "../../services/fileUtils";
 import type { DriveFile, DriveFolder } from "../../types/Drive";
 import { DriveItemsView } from "../components/drive/DriveItemsView";
 import { useDriveItemActions } from "../components/drive/useDriveItemActions";
@@ -12,6 +13,12 @@ const Starred = () => {
   const { driveVersion } = useUploads();
   const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [files, setFiles] = useState<DriveFile[]>([]);
+  const [foldersCursor, setFoldersCursor] = useState<string | null>(null);
+  const [foldersHasMore, setFoldersHasMore] = useState(false);
+  const [loadingMoreFolders, setLoadingMoreFolders] = useState(false);
+  const [filesCursor, setFilesCursor] = useState<string | null>(null);
+  const [filesHasMore, setFilesHasMore] = useState(false);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const loadStarred = useCallback(async () => {
@@ -20,12 +27,52 @@ const Starred = () => {
       const res = await getStarredItems();
       setFolders(res.folders);
       setFiles(res.files);
+      setFoldersCursor(res.pagination.folders.next_cursor);
+      setFoldersHasMore(res.pagination.folders.has_more);
+      setFilesCursor(res.pagination.files.next_cursor);
+      setFilesHasMore(res.pagination.files.has_more);
     } catch {
       showError("Failed to load Starred items.");
     } finally {
       setLoading(false);
     }
   }, [showError]);
+
+  const handleLoadMoreFolders = useCallback(async () => {
+    if (!foldersCursor || loadingMoreFolders) return;
+    setLoadingMoreFolders(true);
+    try {
+      const res = await getStarredItems({
+        target: "folders",
+        folders_cursor: foldersCursor,
+      });
+      setFolders((prev) => mergeUniqueById(prev, res.folders));
+      setFoldersCursor(res.pagination.folders.next_cursor);
+      setFoldersHasMore(res.pagination.folders.has_more);
+    } catch {
+      showError("Failed to load more starred folders.");
+    } finally {
+      setLoadingMoreFolders(false);
+    }
+  }, [foldersCursor, loadingMoreFolders, showError]);
+
+  const handleLoadMoreFiles = useCallback(async () => {
+    if (!filesCursor || loadingMoreFiles) return;
+    setLoadingMoreFiles(true);
+    try {
+      const res = await getStarredItems({
+        target: "files",
+        files_cursor: filesCursor,
+      });
+      setFiles((prev) => mergeUniqueById(prev, res.files));
+      setFilesCursor(res.pagination.files.next_cursor);
+      setFilesHasMore(res.pagination.files.has_more);
+    } catch {
+      showError("Failed to load more starred files.");
+    } finally {
+      setLoadingMoreFiles(false);
+    }
+  }, [filesCursor, loadingMoreFiles, showError]);
 
   useEffect(() => {
     void loadStarred();
@@ -64,6 +111,12 @@ const Starred = () => {
           folders={folders}
           files={files}
           showLocationBadge
+          foldersHasMore={foldersHasMore}
+          loadingMoreFolders={loadingMoreFolders}
+          onLoadMoreFolders={() => void handleLoadMoreFolders()}
+          filesHasMore={filesHasMore}
+          loadingMoreFiles={loadingMoreFiles}
+          onLoadMoreFiles={() => void handleLoadMoreFiles()}
           {...actions}
         />
       )}

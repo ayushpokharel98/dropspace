@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Ban,
   Check,
@@ -25,8 +25,12 @@ import {
   updateOwnerShareLink,
 } from "../../services/DriveService";
 import { getFileTypeVisual } from "../../services/fileTypeVisual";
-import { formatShortDate, getFileSize } from "../../services/fileUtils";
-import type { OwnerShareLink, ShareLinkStatus } from "../../types/Drive";
+import { formatShortDate, getFileSize, mergeUniqueById } from "../../services/fileUtils";
+import type {
+  OwnerShareLink,
+  OwnerShareLinksSummary,
+  ShareLinkStatus,
+} from "../../types/Drive";
 import { ConfirmDangerModal } from "../components/drive/DriveModals";
 import { useToast } from "../contexts/ToastContext";
 import { useUploads } from "../contexts/UploadContext";
@@ -88,24 +92,44 @@ const SharedLinks = () => {
   const [refreshTick, setRefreshTick] = useState(0);
   const [loadedKey, setLoadedKey] = useState<string>("");
   const [links, setLinks] = useState<OwnerShareLink[]>([]);
+  const [summary, setSummary] = useState<OwnerShareLinksSummary | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
 
-  const requestKey = `${driveVersion}:${refreshTick}`;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchQuery.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const requestKey = `${driveVersion}:${refreshTick}:${statusFilter}:${debouncedQuery}`;
   const loading = loadedKey !== requestKey;
 
   useEffect(() => {
     let cancelled = false;
 
-    getOwnerShareLinks({ include_inactive: true })
+    getOwnerShareLinks({
+      include_inactive: true,
+      status: statusFilter,
+      q: debouncedQuery || undefined,
+      page_size: 20,
+    })
       .then((res) => {
         if (cancelled) return;
         setLinks(res.links);
+        setNextCursor(res.pagination.next_cursor);
+        setHasMore(res.pagination.has_more);
+        if (res.summary) setSummary(res.summary);
         setLoadError(null);
         setLoadedKey(requestKey);
       })
@@ -119,37 +143,40 @@ const SharedLinks = () => {
     return () => {
       cancelled = true;
     };
-  }, [requestKey, showError]);
+  }, [requestKey, statusFilter, debouncedQuery, showError]);
 
-  const counts = useMemo(() => {
-    const result = {
-      all: links.length,
-      active: 0,
-      expired: 0,
-      revoked: 0,
-      trashed: 0,
-      passwordProtected: 0,
-    };
-    for (const link of links) {
-      const st = resolveLinkStatus(link);
-      result[st] += 1;
-      if (link.is_password_protected) result.passwordProtected += 1;
+  const handleLoadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const res = await getOwnerShareLinks({
+        include_inactive: true,
+        status: statusFilter,
+        q: debouncedQuery || undefined,
+        cursor: nextCursor,
+        page_size: 20,
+      });
+      setLinks((prev) => mergeUniqueById(prev, res.links));
+      setNextCursor(res.pagination.next_cursor);
+      setHasMore(res.pagination.has_more);
+      if (res.summary) setSummary(res.summary);
+    } catch {
+      showError("Failed to load more shared links.");
+    } finally {
+      setLoadingMore(false);
     }
-    return result;
-  }, [links]);
+  };
 
-  const filteredLinks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return links.filter((link) => {
-      const st = resolveLinkStatus(link);
-      if (statusFilter !== "all" && st !== statusFilter) return false;
-      if (q) {
-        const name = (link.item_name ?? "").toLowerCase();
-        if (!name.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [links, statusFilter, searchQuery]);
+  const counts = summary ?? {
+    all: links.length,
+    active: links.filter((l) => resolveLinkStatus(l) === "active").length,
+    expired: links.filter((l) => resolveLinkStatus(l) === "expired").length,
+    revoked: links.filter((l) => resolveLinkStatus(l) === "revoked").length,
+    trashed: links.filter((l) => resolveLinkStatus(l) === "trashed").length,
+    password_protected: links.filter((l) => l.is_password_protected).length,
+  };
+
+  const filteredLinks = links;
 
   const handleCopy = async (link: OwnerShareLink) => {
     if (!link.token) return;
@@ -230,7 +257,7 @@ const SharedLinks = () => {
         <div className="rounded-2xl border border-line bg-raised p-4">
           <p className="text-xs font-medium text-ink-muted">Password protected</p>
           <p className="mt-1 text-2xl font-bold text-accent">
-            {counts.passwordProtected}
+            {counts.password_protected}
           </p>
         </div>
         <div className="rounded-2xl border border-line bg-raised p-4">
@@ -317,7 +344,7 @@ const SharedLinks = () => {
             Try again
           </button>
         </div>
-      ) : links.length === 0 ? (
+      ) : counts.all === 0 && !hasActiveFilters ? (
         <div className="flex flex-col items-center justify-center rounded-3xl border-2 border-dashed border-line bg-surface/50 px-6 py-16 text-center">
           <span className="grid size-16 place-items-center rounded-2xl bg-accent/10 text-accent">
             <Link2 className="size-8" />
@@ -551,6 +578,20 @@ const SharedLinks = () => {
         </div>
       )}
 
+      {hasMore && !loading && (
+        <div className="mt-4 flex justify-center">
+          <button
+            type="button"
+            onClick={() => void handleLoadMore()}
+            disabled={loadingMore}
+            className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-5 py-2.5 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+          >
+            {loadingMore && <Loader2 className="size-3.5 animate-spin" />}
+            Load more links
+          </button>
+        </div>
+      )}
+
       <ConfirmDangerModal
         open={Boolean(confirmAction)}
         title={
@@ -576,12 +617,14 @@ const SharedLinks = () => {
                 item.id === confirmAction.link.id ? res.link : item,
               ),
             );
+            setRefreshTick((n) => n + 1);
             success("Share link revoked.");
           } else {
             await deleteOwnerShareLink(confirmAction.link.id);
             setLinks((prev) =>
               prev.filter((item) => item.id !== confirmAction.link.id),
             );
+            setRefreshTick((n) => n + 1);
             success("Share link deleted.");
           }
         }}

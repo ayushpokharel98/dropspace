@@ -26,7 +26,7 @@ import {
 } from "lucide-react";
 import { createPortal } from "react-dom";
 import { getFolderTree, getOwnerShareLinks } from "../../../services/DriveService";
-import { getFilePreviewKind } from "../../../services/fileUtils";
+import { getFilePreviewKind, mergeUniqueById } from "../../../services/fileUtils";
 import type {
   DriveFolder,
   OwnerShareLink,
@@ -325,15 +325,21 @@ interface TreeNode extends DriveFolder {
 }
 
 function buildFlattenedTree(folders: DriveFolder[]): TreeNode[] {
+  const presentIds = new Set(folders.map((f) => f.id));
   const byParent = new Map<string | null, DriveFolder[]>();
   for (const f of folders) {
-    const key = f.is_root ? null : f.parent_id;
+    // Keep nodes whose parent has not been fetched yet visible at root depth
+    const key =
+      f.is_root || !f.parent_id || !presentIds.has(f.parent_id)
+        ? null
+        : f.parent_id;
     const list = byParent.get(key) ?? [];
     list.push(f);
     byParent.set(key, list);
   }
 
   const result: TreeNode[] = [];
+  const visited = new Set<string>();
   const walk = (parentId: string | null, depth: number) => {
     const children = byParent.get(parentId) ?? [];
     children.sort((a, b) => {
@@ -341,6 +347,8 @@ function buildFlattenedTree(folders: DriveFolder[]): TreeNode[] {
       return a.name.localeCompare(b.name);
     });
     for (const child of children) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
       result.push({ ...child, depth });
       walk(child.id, depth + 1);
     }
@@ -359,25 +367,58 @@ export const MoveItemModal = ({
   onClose,
   onSubmit,
 }: MoveItemModalProps) => {
-  const [nodes, setNodes] = useState<TreeNode[]>([]);
+  const [rawFolders, setRawFolders] = useState<DriveFolder[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedId, setSelectedId] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  const nodes = buildFlattenedTree(rawFolders);
+
   useEffect(() => {
     if (!open) return;
     setLoading(true);
     setError("");
-    getFolderTree(itemType === "folder" ? itemId : undefined)
+    setRawFolders([]);
+    setNextCursor(null);
+    setHasMore(false);
+    getFolderTree({
+      excludeFolderId: itemType === "folder" ? itemId : undefined,
+      pageSize: 50,
+    })
       .then((res) => {
+        setRawFolders(res.folders);
+        setNextCursor(res.pagination.next_cursor);
+        setHasMore(res.pagination.has_more);
         const flat = buildFlattenedTree(res.folders);
-        setNodes(flat);
         setSelectedId(currentParentId || flat[0]?.id || "");
       })
       .catch(() => setError("Failed to load folders."))
       .finally(() => setLoading(false));
   }, [open, itemType, itemId, currentParentId]);
+
+  const handleLoadMoreFolders = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setError("");
+    try {
+      const res = await getFolderTree({
+        excludeFolderId: itemType === "folder" ? itemId : undefined,
+        cursor: nextCursor,
+        pageSize: 50,
+      });
+      setRawFolders((prev) => mergeUniqueById(prev, res.folders));
+      setNextCursor(res.pagination.next_cursor);
+      setHasMore(res.pagination.has_more);
+    } catch {
+      setError("Failed to load more folders.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const handleMove = async () => {
     if (!selectedId || selectedId === currentParentId) {
@@ -458,6 +499,19 @@ export const MoveItemModal = ({
                 </button>
               );
             })
+          )}
+          {!loading && hasMore && (
+            <div className="p-1.5 pt-2">
+              <button
+                type="button"
+                onClick={() => void handleLoadMoreFolders()}
+                disabled={loadingMore}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-line bg-raised py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:text-accent disabled:opacity-60"
+              >
+                {loadingMore && <Loader2 className="size-3.5 animate-spin" />}
+                Load more folders
+              </button>
+            </div>
           )}
         </div>
 

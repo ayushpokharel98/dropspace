@@ -38,12 +38,45 @@ export interface StorageUsage {
   available_bytes: number;
 }
 
+export interface CursorPaginationMeta {
+  next_cursor: string | null;
+  has_more: boolean;
+  page_size: number;
+}
+
+export interface DualCursorPaginationMeta {
+  folders: CursorPaginationMeta;
+  files: CursorPaginationMeta;
+}
+
+export interface DualPaginationParams {
+  folders_cursor?: string;
+  files_cursor?: string;
+  page_size?: number;
+  target?: "folders" | "files";
+}
+
+export interface OwnerShareLinksSummary {
+  all: number;
+  active: number;
+  expired: number;
+  revoked: number;
+  trashed: number;
+  password_protected: number;
+}
+
 export interface FolderContentsResponse {
   folder: DriveFolder;
   breadcrumbs: BreadcrumbItem[];
   folders: DriveFolder[];
   files: DriveFile[];
   storage: StorageUsage;
+  pagination: DualCursorPaginationMeta;
+}
+
+export interface FolderTreeResponse {
+  folders: DriveFolder[];
+  pagination: CursorPaginationMeta;
 }
 
 export interface TrashContentsResponse {
@@ -51,11 +84,13 @@ export interface TrashContentsResponse {
   files: DriveFile[];
   retention_days: number;
   storage: StorageUsage;
+  pagination: DualCursorPaginationMeta;
 }
 
 export interface StarredContentsResponse {
   folders: DriveFolder[];
   files: DriveFile[];
+  pagination: DualCursorPaginationMeta;
 }
 
 export interface RecentsResponse {
@@ -200,6 +235,7 @@ export interface PublicShareDetailResponse {
   breadcrumbs?: BreadcrumbItem[];
   folders?: PublicSharedFolder[];
   files?: PublicSharedFile[];
+  pagination?: DualCursorPaginationMeta;
 }
 
 export interface PublicShareVerifyResponse extends PublicShareDetailResponse {
@@ -227,6 +263,12 @@ export interface OwnerShareLink {
   expires_at: string | null;
   revoked_at: string | null;
   created_at: string;
+}
+
+export interface OwnerShareLinksResponse {
+  links: OwnerShareLink[];
+  pagination: CursorPaginationMeta;
+  summary?: OwnerShareLinksSummary;
 }
 
 export interface ShareItemResponse {

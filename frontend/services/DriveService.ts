@@ -3,15 +3,19 @@ import type {
   DownloadUrlResponse,
   DriveFile,
   DriveFolder,
+  DualPaginationParams,
   FolderContentsResponse,
+  FolderTreeResponse,
   InitiateUploadResponse,
   OwnerShareLink,
+  OwnerShareLinksResponse,
   PublicShareDetailResponse,
   PublicShareVerifyResponse,
   RecentsResponse,
   SearchDriveResponse,
   ShareItemPayload,
   ShareItemResponse,
+  ShareLinkStatus,
   StarredContentsResponse,
   StorageUsage,
   TrashContentsResponse,
@@ -25,11 +29,15 @@ export async function getStorageQuota(): Promise<StorageUsage> {
 
 export async function getFolderContents(
   folderId: string = "root",
+  params?: DualPaginationParams,
 ): Promise<FolderContentsResponse> {
-  if (!folderId || folderId === "root") {
-    return apiFetch<FolderContentsResponse>("/drive/folders/root/");
-  }
-  return apiFetch<FolderContentsResponse>(`/drive/folders/${folderId}/contents/`);
+  const endpoint =
+    !folderId || folderId === "root"
+      ? "/drive/folders/root/"
+      : `/drive/folders/${folderId}/contents/`;
+  return apiFetch<FolderContentsResponse>(endpoint, {
+    params,
+  });
 }
 
 export async function createFolder(payload: {
@@ -43,11 +51,19 @@ export async function createFolder(payload: {
 }
 
 export async function getFolderTree(
-  excludeFolderId?: string,
-): Promise<{ folders: DriveFolder[] }> {
-  const params = excludeFolderId ? { exclude_folder_id: excludeFolderId } : undefined;
-  return apiFetch<{ folders: DriveFolder[] }>("/drive/folders/tree/", {
-    params,
+  options?:
+    | string
+    | { excludeFolderId?: string; cursor?: string; pageSize?: number },
+): Promise<FolderTreeResponse> {
+  const opts =
+    typeof options === "string" ? { excludeFolderId: options } : options;
+  const params: Record<string, string | number> = {};
+  if (opts?.excludeFolderId) params.exclude_folder_id = opts.excludeFolderId;
+  if (opts?.cursor) params.cursor = opts.cursor;
+  if (opts?.pageSize) params.page_size = opts.pageSize;
+
+  return apiFetch<FolderTreeResponse>("/drive/folders/tree/", {
+    params: Object.keys(params).length > 0 ? params : undefined,
   });
 }
 
@@ -120,8 +136,10 @@ export async function getFileDownloadUrl(
   });
 }
 
-export async function getStarredItems(): Promise<StarredContentsResponse> {
-  return apiFetch<StarredContentsResponse>("/drive/starred/");
+export async function getStarredItems(
+  params?: DualPaginationParams,
+): Promise<StarredContentsResponse> {
+  return apiFetch<StarredContentsResponse>("/drive/starred/", { params });
 }
 
 export async function getRecentFiles(): Promise<RecentsResponse> {
@@ -134,8 +152,10 @@ export async function searchDrive(query: string): Promise<SearchDriveResponse> {
   });
 }
 
-export async function getTrashItems(): Promise<TrashContentsResponse> {
-  return apiFetch<TrashContentsResponse>("/drive/trash/");
+export async function getTrashItems(
+  params?: DualPaginationParams,
+): Promise<TrashContentsResponse> {
+  return apiFetch<TrashContentsResponse>("/drive/trash/", { params });
 }
 
 export async function emptyTrash(): Promise<{
@@ -207,17 +227,27 @@ export async function abortUpload(
   );
 }
 
-export async function getOwnerShareLinks(params: {
-  folder_id?: string;
-  file_id?: string;
-  include_inactive?: boolean;
-} = {}): Promise<{ links: OwnerShareLink[] }> {
-  const query: Record<string, string> = {};
+export async function getOwnerShareLinks(
+  params: {
+    folder_id?: string;
+    file_id?: string;
+    include_inactive?: boolean;
+    status?: ShareLinkStatus | "all";
+    q?: string;
+    cursor?: string;
+    page_size?: number;
+  } = {},
+): Promise<OwnerShareLinksResponse> {
+  const query: Record<string, string | number> = {};
   if (params.folder_id) query.folder_id = params.folder_id;
   if (params.file_id) query.file_id = params.file_id;
   if (params.include_inactive) query.include_inactive = "1";
+  if (params.status && params.status !== "all") query.status = params.status;
+  if (params.q && params.q.trim()) query.q = params.q.trim();
+  if (params.cursor) query.cursor = params.cursor;
+  if (params.page_size) query.page_size = params.page_size;
 
-  return apiFetch<{ links: OwnerShareLink[] }>("/drive/share/public/", {
+  return apiFetch<OwnerShareLinksResponse>("/drive/share/public/", {
     params: Object.keys(query).length > 0 ? query : undefined,
   });
 }
@@ -298,12 +328,26 @@ function buildUnlockHeaders(unlockToken?: string | null): Record<string, string>
 
 export async function getPublicShareItem(
   token: string,
-  options?: { folderId?: string; unlockToken?: string | null },
+  options?: {
+    folderId?: string;
+    unlockToken?: string | null;
+    foldersCursor?: string;
+    filesCursor?: string;
+    pageSize?: number;
+    target?: "folders" | "files";
+  },
 ): Promise<PublicShareDetailResponse> {
+  const params: Record<string, string | number> = {};
+  if (options?.folderId) params.folder_id = options.folderId;
+  if (options?.foldersCursor) params.folders_cursor = options.foldersCursor;
+  if (options?.filesCursor) params.files_cursor = options.filesCursor;
+  if (options?.pageSize) params.page_size = options.pageSize;
+  if (options?.target) params.target = options.target;
+
   return publicApiFetch<PublicShareDetailResponse>(
     `/drive/share/public/${encodeURIComponent(token)}/`,
     {
-      params: options?.folderId ? { folder_id: options.folderId } : undefined,
+      params: Object.keys(params).length > 0 ? params : undefined,
       headers: buildUnlockHeaders(options?.unlockToken),
     },
   );

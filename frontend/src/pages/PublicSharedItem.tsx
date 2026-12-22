@@ -38,8 +38,10 @@ import {
   getFilePreviewKind,
   getFileSize,
   isSafeInlineNativeMime,
+  mergeUniqueById,
 } from "../../services/fileUtils";
 import type {
+  CursorPaginationMeta,
   PublicShareDetailResponse,
   PublicSharedFile,
   PublicSharedFolder,
@@ -210,6 +212,21 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
   );
   const [modalFile, setModalFile] = useState<PublicSharedFile | null>(null);
   const [modalPreviewUrl, setModalPreviewUrl] = useState<string | null>(null);
+  const [extraPagination, setExtraPagination] = useState<{
+    key: string;
+    extraFolders: PublicSharedFolder[];
+    foldersMeta: CursorPaginationMeta | null;
+    extraFiles: PublicSharedFile[];
+    filesMeta: CursorPaginationMeta | null;
+  }>({
+    key: "",
+    extraFolders: [],
+    foldersMeta: null,
+    extraFiles: [],
+    filesMeta: null,
+  });
+  const [loadingMoreFolders, setLoadingMoreFolders] = useState(false);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
 
   const shareRequestKey = `${token}:${activeFolderId ?? ""}:${unlockToken ?? ""}`;
   const isCurrentShareLoaded = shareState.key === shareRequestKey;
@@ -454,6 +471,91 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
       setSearchParams({});
     } else {
       setSearchParams({ folder: folderId });
+    }
+  };
+
+  const activeExtra =
+    extraPagination.key === shareRequestKey ? extraPagination : null;
+  const currentFoldersMeta =
+    activeExtra?.foldersMeta ?? shareData?.pagination?.folders ?? null;
+  const currentFilesMeta =
+    activeExtra?.filesMeta ?? shareData?.pagination?.files ?? null;
+
+  const handleLoadMoreFolders = async () => {
+    const cursor = currentFoldersMeta?.next_cursor;
+    if (!token || !cursor || loadingMoreFolders) return;
+    setLoadingMoreFolders(true);
+    try {
+      const res = await getPublicShareItem(token, {
+        folderId: activeFolderId,
+        unlockToken,
+        target: "folders",
+        foldersCursor: cursor,
+      });
+      const incoming = res.folders ?? [];
+      const nextMeta = res.pagination?.folders ?? null;
+      setExtraPagination((prev) => {
+        const same = prev.key === shareRequestKey;
+        return {
+          key: shareRequestKey,
+          extraFolders: mergeUniqueById(
+            same ? prev.extraFolders : [],
+            incoming,
+          ),
+          foldersMeta: nextMeta,
+          extraFiles: same ? prev.extraFiles : [],
+          filesMeta: same ? prev.filesMeta : null,
+        };
+      });
+    } catch (err) {
+      const info = await extractErrorDetail(
+        err,
+        "Failed to load more folders.",
+      );
+      if (info.status === 403 && info.code === "password_required") {
+        clearStoredUnlockToken(token);
+        setUnlockToken(null);
+        return;
+      }
+      showError(info.detail);
+    } finally {
+      setLoadingMoreFolders(false);
+    }
+  };
+
+  const handleLoadMoreFiles = async () => {
+    const cursor = currentFilesMeta?.next_cursor;
+    if (!token || !cursor || loadingMoreFiles) return;
+    setLoadingMoreFiles(true);
+    try {
+      const res = await getPublicShareItem(token, {
+        folderId: activeFolderId,
+        unlockToken,
+        target: "files",
+        filesCursor: cursor,
+      });
+      const incoming = res.files ?? [];
+      const nextMeta = res.pagination?.files ?? null;
+      setExtraPagination((prev) => {
+        const same = prev.key === shareRequestKey;
+        return {
+          key: shareRequestKey,
+          extraFolders: same ? prev.extraFolders : [],
+          foldersMeta: same ? prev.foldersMeta : null,
+          extraFiles: mergeUniqueById(same ? prev.extraFiles : [], incoming),
+          filesMeta: nextMeta,
+        };
+      });
+    } catch (err) {
+      const info = await extractErrorDetail(err, "Failed to load more files.");
+      if (info.status === 403 && info.code === "password_required") {
+        clearStoredUnlockToken(token);
+        setUnlockToken(null);
+        return;
+      }
+      showError(info.detail);
+    } finally {
+      setLoadingMoreFiles(false);
     }
   };
 
@@ -809,8 +911,16 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
           (() => {
             const currentFolder = shareData.folder;
             const breadcrumbs = shareData.breadcrumbs ?? [];
-            const folders = shareData.folders ?? [];
-            const files = shareData.files ?? [];
+            const folders = mergeUniqueById(
+              shareData.folders ?? [],
+              activeExtra?.extraFolders ?? [],
+            );
+            const files = mergeUniqueById(
+              shareData.files ?? [],
+              activeExtra?.extraFiles ?? [],
+            );
+            const foldersHasMore = Boolean(currentFoldersMeta?.has_more);
+            const filesHasMore = Boolean(currentFilesMeta?.has_more);
             const isPreparingCurrentZip =
               Boolean(currentFolder) && downloadingZipId === currentFolder?.id;
 
@@ -864,8 +974,12 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
                         </span>
                       </span>
                       <span>
-                        • {folders.length} folder{folders.length === 1 ? "" : "s"},{" "}
-                        {files.length} file{files.length === 1 ? "" : "s"}
+                        • {folders.length}
+                        {foldersHasMore ? "+" : ""} folder
+                        {folders.length === 1 && !foldersHasMore ? "" : "s"},{" "}
+                        {files.length}
+                        {filesHasMore ? "+" : ""} file
+                        {files.length === 1 && !filesHasMore ? "" : "s"}
                       </span>
                       {link.expires_at && (
                         <span className="inline-flex items-center gap-1">
@@ -943,7 +1057,8 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
                     </p>
                   </div>
                 ) : viewMode === "list" ? (
-                  <div className="overflow-hidden rounded-2xl border border-line bg-raised">
+                  <div className="space-y-3">
+                    <div className="overflow-hidden rounded-2xl border border-line bg-raised">
                     <div className="grid grid-cols-[minmax(0,1fr)_96px] gap-3 border-b border-line px-4 py-2.5 text-xs font-semibold text-ink-muted sm:grid-cols-[minmax(0,1fr)_100px_120px_96px]">
                       <span>Name</span>
                       <span className="hidden sm:block">Size</span>
@@ -1067,13 +1182,46 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
                         );
                       })}
                     </div>
+                    </div>
+
+                    {(foldersHasMore || filesHasMore) && (
+                      <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                        {foldersHasMore && (
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadMoreFolders()}
+                            disabled={loadingMoreFolders}
+                            className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+                          >
+                            {loadingMoreFolders && (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            )}
+                            Load more folders
+                          </button>
+                        )}
+                        {filesHasMore && (
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadMoreFiles()}
+                            disabled={loadingMoreFiles}
+                            className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+                          >
+                            {loadingMoreFiles && (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            )}
+                            Load more files
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="space-y-6">
                     {folders.length > 0 && (
                       <section className="space-y-3">
                         <h2 className="text-xs font-semibold tracking-wider text-ink-muted uppercase">
-                          Folders
+                          Folders ({folders.length}
+                          {foldersHasMore ? "+" : ""})
                         </h2>
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
                           {folders.map((folder) => {
@@ -1117,13 +1265,29 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
                             );
                           })}
                         </div>
+                        {foldersHasMore && (
+                          <div className="flex justify-center pt-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleLoadMoreFolders()}
+                              disabled={loadingMoreFolders}
+                              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+                            >
+                              {loadingMoreFolders && (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              )}
+                              Load more folders
+                            </button>
+                          </div>
+                        )}
                       </section>
                     )}
 
                     {files.length > 0 && (
                       <section className="space-y-3">
                         <h2 className="text-xs font-semibold tracking-wider text-ink-muted uppercase">
-                          Files
+                          Files ({files.length}
+                          {filesHasMore ? "+" : ""})
                         </h2>
                         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
                           {files.map((file) => {
@@ -1197,6 +1361,21 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
                             );
                           })}
                         </div>
+                        {filesHasMore && (
+                          <div className="flex justify-center pt-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleLoadMoreFiles()}
+                              disabled={loadingMoreFiles}
+                              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+                            >
+                              {loadingMoreFiles && (
+                                <Loader2 className="size-3.5 animate-spin" />
+                              )}
+                              Load more files
+                            </button>
+                          </div>
+                        )}
                       </section>
                     )}
                   </div>

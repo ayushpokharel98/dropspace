@@ -4,6 +4,7 @@ import {
   Eye,
   Folder,
   FolderInput,
+  Loader2,
   MoreVertical,
   Pencil,
   Share,
@@ -36,6 +37,12 @@ interface DriveItemsViewProps {
   onMoveFile: (file: DriveFile) => void;
   onShareFile: (file: DriveFile) => void;
   onTrashFile: (file: DriveFile) => void;
+  foldersHasMore?: boolean;
+  loadingMoreFolders?: boolean;
+  onLoadMoreFolders?: () => void;
+  filesHasMore?: boolean;
+  loadingMoreFiles?: boolean;
+  onLoadMoreFiles?: () => void;
 }
 
 export const DriveItemsView = ({
@@ -55,6 +62,12 @@ export const DriveItemsView = ({
   onMoveFile,
   onShareFile,
   onTrashFile,
+  foldersHasMore = false,
+  loadingMoreFolders = false,
+  onLoadMoreFolders,
+  filesHasMore = false,
+  loadingMoreFiles = false,
+  onLoadMoreFiles,
 }: DriveItemsViewProps) => {
   const navigate = useNavigate();
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -76,6 +89,7 @@ export const DriveItemsView = ({
 
   if (viewMode === "list") {
     return (
+      <>
       <div
         ref={containerRef}
         className="overflow-visible rounded-2xl border border-line bg-raised"
@@ -282,6 +296,35 @@ export const DriveItemsView = ({
           })}
         </div>
       </div>
+
+      {(foldersHasMore && onLoadMoreFolders) ||
+      (filesHasMore && onLoadMoreFiles) ? (
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+          {foldersHasMore && onLoadMoreFolders && (
+            <button
+              type="button"
+              onClick={onLoadMoreFolders}
+              disabled={loadingMoreFolders}
+              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+            >
+              {loadingMoreFolders && <Loader2 className="size-3.5 animate-spin" />}
+              Load more folders
+            </button>
+          )}
+          {filesHasMore && onLoadMoreFiles && (
+            <button
+              type="button"
+              onClick={onLoadMoreFiles}
+              disabled={loadingMoreFiles}
+              className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+            >
+              {loadingMoreFiles && <Loader2 className="size-3.5 animate-spin" />}
+              Load more files
+            </button>
+          )}
+        </div>
+      ) : null}
+    </>
     );
   }
 
@@ -291,7 +334,8 @@ export const DriveItemsView = ({
       {folders.length > 0 && (
         <section className="space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-            Folders ({folders.length})
+            Folders ({folders.length}
+            {foldersHasMore ? "+" : ""})
           </h3>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
             {folders.map((folder) => (
@@ -376,13 +420,27 @@ export const DriveItemsView = ({
               </div>
             ))}
           </div>
+          {foldersHasMore && onLoadMoreFolders && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={onLoadMoreFolders}
+                disabled={loadingMoreFolders}
+                className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+              >
+                {loadingMoreFolders && <Loader2 className="size-3.5 animate-spin" />}
+                Load more folders
+              </button>
+            </div>
+          )}
         </section>
       )}
 
       {files.length > 0 && (
         <section className="space-y-3">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
-            Files ({files.length})
+            Files ({files.length}
+            {filesHasMore ? "+" : ""})
           </h3>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-4">
             {files.map((file) => {
@@ -508,6 +566,19 @@ export const DriveItemsView = ({
               );
             })}
           </div>
+          {filesHasMore && onLoadMoreFiles && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={onLoadMoreFiles}
+                disabled={loadingMoreFiles}
+                className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-4 py-2 text-xs font-semibold text-ink transition hover:border-accent/40 hover:bg-surface disabled:opacity-60"
+              >
+                {loadingMoreFiles && <Loader2 className="size-3.5 animate-spin" />}
+                Load more files
+              </button>
+            </div>
+          )}
         </section>
       )}
     </div>

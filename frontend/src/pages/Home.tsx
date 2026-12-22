@@ -45,9 +45,9 @@ const Home = () => {
   const loadRootOverview = useCallback(async () => {
     setLoadingDrive(true);
     try {
-      const res = await getFolderContents("root");
-      setRootFolders(res.folders.slice(0, 8));
-      setRootFiles(res.files.slice(0, 8));
+      const res = await getFolderContents("root", { page_size: 8 });
+      setRootFolders(res.folders);
+      setRootFiles(res.files);
       setStorage(res.storage);
     } catch {
       // Handled gracefully

@@ -13,7 +13,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from django.contrib.auth.hashers import make_password, check_password
@@ -1308,33 +1308,105 @@ class DrivePublicShareService:
         return shared_link
 
     @staticmethod
+    def _owner_link_status_filters(now) -> dict[str, Q]:
+        not_revoked = Q(revoked_at__isnull=True)
+        target_missing = Q(shared_folder__isnull=True, shared_file__isnull=True)
+        target_trashed = Q(shared_folder__is_trashed=True) | Q(
+            shared_file__is_trashed=True
+        )
+        is_trashed = target_missing | target_trashed
+        is_expired = Q(expires_at__isnull=False, expires_at__lte=now)
+
+        return {
+            "revoked": Q(revoked_at__isnull=False),
+            "trashed": not_revoked & is_trashed,
+            "expired": not_revoked & ~is_trashed & is_expired,
+            "active": not_revoked & ~is_trashed & ~is_expired,
+        }
+
+    @classmethod
+    def get_owner_links_queryset(
+        cls,
+        user,
+        *,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+        include_inactive: bool = False,
+        status_filter: str | None = None,
+        search_query: str | None = None,
+    ):
+        if shared_folder_id and shared_file_id:
+            raise ValidationError("Provide either a folder or a file, not both.")
+
+        qs = ShareLink.objects.select_related(
+            "created_by", "shared_folder", "shared_file"
+        ).filter(created_by=user)
+
+        if shared_folder_id:
+            qs = qs.filter(shared_folder_id=shared_folder_id)
+        elif shared_file_id:
+            qs = qs.filter(shared_file_id=shared_file_id)
+
+        filters = cls._owner_link_status_filters(timezone.now())
+
+        normalized_status = (status_filter or "").strip().lower()
+        if normalized_status and normalized_status != "all":
+            if normalized_status not in filters:
+                raise ValidationError(
+                    {
+                        "status": (
+                            "Must be one of: all, active, expired, revoked, trashed."
+                        )
+                    }
+                )
+            if not include_inactive and normalized_status != "active":
+                return qs.none()
+            qs = qs.filter(filters[normalized_status])
+        elif not include_inactive:
+            qs = qs.filter(filters["active"])
+
+        q = (search_query or "").strip()
+        if q:
+            qs = qs.filter(
+                Q(shared_folder__name__icontains=q)
+                | Q(shared_file__original_name__icontains=q)
+            )
+
+        return qs.order_by("-created_at", "-id")
+
+    @classmethod
+    def get_owner_links_summary(cls, user) -> dict[str, int]:
+        filters = cls._owner_link_status_filters(timezone.now())
+        agg = ShareLink.objects.filter(created_by=user).aggregate(
+            all=Count("id"),
+            active=Count("id", filter=filters["active"]),
+            expired=Count("id", filter=filters["expired"]),
+            revoked=Count("id", filter=filters["revoked"]),
+            trashed=Count("id", filter=filters["trashed"]),
+            password_protected=Count(
+                "id",
+                filter=Q(password__isnull=False) & ~Q(password=""),
+            ),
+        )
+        return {k: int(v or 0) for k, v in agg.items()}
+
+    @classmethod
     def list_owner_links(
+        cls,
         user,
         *,
         shared_folder_id: UUID | None = None,
         shared_file_id: UUID | None = None,
         include_inactive: bool = False,
     ) -> list[ShareLink]:
-        if shared_folder_id and shared_file_id:
-            raise ValidationError("Provide either a folder or a file, not both.")
-
-        qs = (
-            ShareLink.objects.select_related(
-                "created_by", "shared_folder", "shared_file"
+        return list(
+            cls.get_owner_links_queryset(
+                user,
+                shared_folder_id=shared_folder_id,
+                shared_file_id=shared_file_id,
+                include_inactive=include_inactive,
             )
-            .filter(created_by=user)
-            .order_by("-created_at")
         )
-        if not include_inactive:
-            qs = qs.filter(revoked_at__isnull=True)
-        if shared_folder_id:
-            qs = qs.filter(shared_folder_id=shared_folder_id)
-        elif shared_file_id:
-            qs = qs.filter(shared_file_id=shared_file_id)
-
-        if include_inactive:
-            return list(qs)
-        return [link for link in qs if link.is_active]
 
     @staticmethod
     @transaction.atomic

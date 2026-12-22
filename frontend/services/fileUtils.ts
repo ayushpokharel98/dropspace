@@ -196,3 +196,19 @@ export const isSafeInlineNativeMime = (mimeType: string): boolean => {
     mime === "application/pdf"
   );
 };
+
+export function mergeUniqueById<T extends { id: string }>(
+  prev: T[],
+  next: T[],
+): T[] {
+  if (next.length === 0) return prev;
+  const seen = new Set(prev.map((item) => item.id));
+  const merged = [...prev];
+  for (const item of next) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}

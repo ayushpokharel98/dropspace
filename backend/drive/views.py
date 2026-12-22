@@ -11,6 +11,18 @@ from rest_framework.views import APIView
 
 from api.storage import StorageError, sanitize_disposition_filename
 from drive.models import FileObject, Folder, ShareLink
+from drive.pagination import (
+    FILE_CREATED_SPEC,
+    FILE_UPDATED_SPEC,
+    FOLDER_NAME_SPEC,
+    FOLDER_TREE_SPEC,
+    SHARE_LINK_SPEC,
+    TRASHED_SPEC,
+    CursorPage,
+    paginate_queryset_cursor,
+    parse_dual_target,
+    parse_page_size,
+)
 from drive.permissions import IsVerifiedUser
 from drive.serializers import (
     CompleteUploadSerializer,
@@ -49,6 +61,54 @@ class BaseDriveView(APIView):
     permission_classes = [IsAuthenticated, IsVerifiedUser]
 
 
+def _paginate_dual_collections(
+    request,
+    folders_qs,
+    files_qs,
+    *,
+    folders_spec,
+    files_spec,
+    default_page_size: int = 50,
+    max_page_size: int = 100,
+) -> tuple[CursorPage, CursorPage]:
+    target = parse_dual_target(request)
+    page_size = parse_page_size(
+        request,
+        default=default_page_size,
+        max_size=max_page_size,
+    )
+    empty_page = CursorPage(
+        items=[],
+        next_cursor=None,
+        has_more=False,
+        page_size=page_size,
+    )
+
+    if target == "files":
+        folders_page = empty_page
+    else:
+        folders_page = paginate_queryset_cursor(
+            folders_qs,
+            spec=folders_spec,
+            cursor=request.query_params.get("folders_cursor"),
+            page_size=page_size,
+            cursor_param="folders_cursor",
+        )
+
+    if target == "folders":
+        files_page = empty_page
+    else:
+        files_page = paginate_queryset_cursor(
+            files_qs,
+            spec=files_spec,
+            cursor=request.query_params.get("files_cursor"),
+            page_size=page_size,
+            cursor_param="files_cursor",
+        )
+
+    return folders_page, files_page
+
+
 class StorageQuotaView(BaseDriveView):
     def get(self, request):
         get_or_create_root_folder(request.user)
@@ -63,26 +123,34 @@ class FolderContentsView(BaseDriveView):
             owner=request.user,
             parent=folder,
             is_trashed=False,
-        ).order_by("name")
+        )
 
-        files = (
-            FileObject.objects.select_related("folder")
-            .filter(
-                owner=request.user,
-                folder=folder,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=False,
-            )
-            .order_by("-created_at")
+        files = FileObject.objects.select_related("folder").filter(
+            owner=request.user,
+            folder=folder,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+        )
+
+        folders_page, files_page = _paginate_dual_collections(
+            request,
+            subfolders,
+            files,
+            folders_spec=FOLDER_NAME_SPEC,
+            files_spec=FILE_CREATED_SPEC,
         )
 
         return Response(
             {
                 "folder": FolderSerializer(folder).data,
                 "breadcrumbs": get_breadcrumbs(folder),
-                "folders": FolderSerializer(subfolders, many=True).data,
-                "files": FileObjectSerializer(files, many=True).data,
+                "folders": FolderSerializer(folders_page.items, many=True).data,
+                "files": FileObjectSerializer(files_page.items, many=True).data,
                 "storage": get_storage_usage(request.user),
+                "pagination": {
+                    "folders": folders_page.to_meta(),
+                    "files": files_page.to_meta(),
+                },
             }
         )
 
@@ -121,13 +189,25 @@ class FolderTreeView(BaseDriveView):
             except ValueError:
                 pass
 
-        qs = Folder.objects.filter(owner=request.user, is_trashed=False).order_by(
-            "-is_root", "name"
-        )
+        qs = Folder.objects.filter(owner=request.user, is_trashed=False)
         if excluded_ids:
             qs = qs.exclude(id__in=excluded_ids)
 
-        return Response({"folders": FolderSerializer(qs, many=True).data})
+        page_size = parse_page_size(request, default=50, max_size=200)
+        page = paginate_queryset_cursor(
+            qs,
+            spec=FOLDER_TREE_SPEC,
+            cursor=request.query_params.get("cursor"),
+            page_size=page_size,
+            cursor_param="cursor",
+        )
+
+        return Response(
+            {
+                "folders": FolderSerializer(page.items, many=True).data,
+                "pagination": page.to_meta(),
+            }
+        )
 
 
 class FolderDetailView(BaseDriveView):
@@ -235,21 +315,28 @@ class StarredListView(BaseDriveView):
             is_root=False,
             is_trashed=False,
             is_starred=True,
-        ).order_by("name")
-        files = (
-            FileObject.objects.select_related("folder")
-            .filter(
-                owner=request.user,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=False,
-                is_starred=True,
-            )
-            .order_by("-updated_at")
+        )
+        files = FileObject.objects.select_related("folder").filter(
+            owner=request.user,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+            is_starred=True,
+        )
+        folders_page, files_page = _paginate_dual_collections(
+            request,
+            folders,
+            files,
+            folders_spec=FOLDER_NAME_SPEC,
+            files_spec=FILE_UPDATED_SPEC,
         )
         return Response(
             {
-                "folders": FolderSerializer(folders, many=True).data,
-                "files": FileObjectSerializer(files, many=True).data,
+                "folders": FolderSerializer(folders_page.items, many=True).data,
+                "files": FileObjectSerializer(files_page.items, many=True).data,
+                "pagination": {
+                    "folders": folders_page.to_meta(),
+                    "files": files_page.to_meta(),
+                },
             }
         )
 
@@ -310,29 +397,36 @@ class TrashListView(BaseDriveView):
                 is_trashed=True,
             )
             .filter(Q(parent__isnull=True) | Q(parent__is_trashed=False))
-            .order_by("-trashed_at")
         )
 
         # Show trashed files whose parent folder is NOT trashed
-        files = (
-            FileObject.objects.select_related("folder")
-            .filter(
-                owner=request.user,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=True,
-                folder__is_trashed=False,
-            )
-            .order_by("-trashed_at")
+        files = FileObject.objects.select_related("folder").filter(
+            owner=request.user,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=True,
+            folder__is_trashed=False,
+        )
+
+        folders_page, files_page = _paginate_dual_collections(
+            request,
+            folders,
+            files,
+            folders_spec=TRASHED_SPEC,
+            files_spec=TRASHED_SPEC,
         )
 
         return Response(
             {
-                "folders": FolderSerializer(folders, many=True).data,
-                "files": FileObjectSerializer(files, many=True).data,
+                "folders": FolderSerializer(folders_page.items, many=True).data,
+                "files": FileObjectSerializer(files_page.items, many=True).data,
                 "retention_days": int(
                     getattr(settings, "DRIVE_TRASH_RETENTION_DAYS", 30)
                 ),
                 "storage": get_storage_usage(request.user),
+                "pagination": {
+                    "folders": folders_page.to_meta(),
+                    "files": files_page.to_meta(),
+                },
             }
         )
 
@@ -477,21 +571,37 @@ class CreatePublicLinkView(BaseDriveView):
             "true",
             "True",
         }
-        links = DrivePublicShareService.list_owner_links(
+        status_filter = request.query_params.get("status")
+        search_query = request.query_params.get("q")
+        links_qs = DrivePublicShareService.get_owner_links_queryset(
             request.user,
             shared_folder_id=folder_uuid,
             shared_file_id=file_uuid,
             include_inactive=include_inactive,
+            status_filter=status_filter,
+            search_query=search_query,
         )
-        return Response(
-            {
-                "links": OwnerShareLinkSerializer(
-                    links,
-                    many=True,
-                    context={"request": request},
-                ).data
-            }
+        page_size = parse_page_size(request, default=20, max_size=100)
+        page = paginate_queryset_cursor(
+            links_qs,
+            spec=SHARE_LINK_SPEC,
+            cursor=request.query_params.get("cursor"),
+            page_size=page_size,
+            cursor_param="cursor",
         )
+        payload = {
+            "links": OwnerShareLinkSerializer(
+                page.items,
+                many=True,
+                context={"request": request},
+            ).data,
+            "pagination": page.to_meta(),
+        }
+        if include_inactive:
+            payload["summary"] = DrivePublicShareService.get_owner_links_summary(
+                request.user
+            )
+        return Response(payload)
 
     def post(self, request):
         serializer = CreatePublicLinkSerializer(data=request.data)
@@ -622,13 +732,21 @@ def _build_public_share_payload(
         owner_id=shared_link.created_by_id,
         parent=current_folder,
         is_trashed=False,
-    ).order_by("name")
+    )
     files = FileObject.objects.filter(
         owner_id=shared_link.created_by_id,
         folder=current_folder,
         status=FileObject.Status.COMPLETED,
         is_trashed=False,
-    ).order_by("-created_at")
+    )
+
+    folders_page, files_page = _paginate_dual_collections(
+        request,
+        subfolders,
+        files,
+        folders_spec=FOLDER_NAME_SPEC,
+        files_spec=FILE_CREATED_SPEC,
+    )
 
     base["root_folder"] = PublicSharedFolderSerializer(shared_link.shared_folder).data
     base["folder"] = PublicSharedFolderSerializer(current_folder).data
@@ -636,8 +754,14 @@ def _build_public_share_payload(
         shared_link.shared_folder,
         current_folder,
     )
-    base["folders"] = PublicSharedFolderSerializer(subfolders, many=True).data
-    base["files"] = PublicSharedFileSerializer(files, many=True).data
+    base["folders"] = PublicSharedFolderSerializer(
+        folders_page.items, many=True
+    ).data
+    base["files"] = PublicSharedFileSerializer(files_page.items, many=True).data
+    base["pagination"] = {
+        "folders": folders_page.to_meta(),
+        "files": files_page.to_meta(),
+    }
     return base
 
 

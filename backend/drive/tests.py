@@ -906,3 +906,326 @@ class DriveSystemTests(TestCase):
         del_res = self.client.delete(f"/api/drive/share/links/{active_link_id}/")
         self.assertEqual(del_res.status_code, status.HTTP_200_OK)
         self.assertFalse(ShareLink.objects.filter(pk=active_link_id).exists())
+
+    def test_cursor_pagination_folder_contents(self):
+        root_res = self.client.get("/api/drive/folders/root/")
+        root = Folder.objects.get(pk=root_res.data["folder"]["id"])
+
+        for name in ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]:
+            Folder.objects.create(owner=self.user, parent=root, name=name)
+        for i in range(5):
+            FileObject.objects.create(
+                owner=self.user,
+                folder=root,
+                original_name=f"doc-{i}.txt",
+                object_key=f"users/{self.user.pk}/files/doc-{i}.txt",
+                mime_type="text/plain",
+                size=100 + i,
+                status=FileObject.Status.COMPLETED,
+            )
+
+        # Page 1: both collections limited to page_size=2
+        p1 = self.client.get("/api/drive/folders/root/?page_size=2")
+        self.assertEqual(p1.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(p1.data["folders"]), 2)
+        self.assertEqual(len(p1.data["files"]), 2)
+        self.assertTrue(p1.data["pagination"]["folders"]["has_more"])
+        self.assertTrue(p1.data["pagination"]["files"]["has_more"])
+
+        # Traverse remaining folders with target=folders
+        seen_folders = [f["id"] for f in p1.data["folders"]]
+        cursor = p1.data["pagination"]["folders"]["next_cursor"]
+        while cursor:
+            res = self.client.get(
+                f"/api/drive/folders/root/?page_size=2&target=folders&folders_cursor={cursor}"
+            )
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            self.assertEqual(res.data["files"], [])
+            seen_folders.extend(f["id"] for f in res.data["folders"])
+            meta = res.data["pagination"]["folders"]
+            cursor = meta["next_cursor"] if meta["has_more"] else None
+        self.assertEqual(len(seen_folders), 5)
+        self.assertEqual(len(set(seen_folders)), 5)
+
+        # Traverse remaining files with target=files
+        seen_files = [f["id"] for f in p1.data["files"]]
+        cursor = p1.data["pagination"]["files"]["next_cursor"]
+        while cursor:
+            res = self.client.get(
+                f"/api/drive/folders/root/?page_size=2&target=files&files_cursor={cursor}"
+            )
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            self.assertEqual(res.data["folders"], [])
+            seen_files.extend(f["id"] for f in res.data["files"])
+            meta = res.data["pagination"]["files"]
+            cursor = meta["next_cursor"] if meta["has_more"] else None
+        self.assertEqual(len(seen_files), 5)
+        self.assertEqual(len(set(seen_files)), 5)
+
+        # Invalid cursor returns 400
+        bad = self.client.get("/api/drive/folders/root/?folders_cursor=not-a-cursor")
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cursor_pagination_starred_trash_and_folder_tree(self):
+        root_res = self.client.get("/api/drive/folders/root/")
+        root = Folder.objects.get(pk=root_res.data["folder"]["id"])
+
+        # Starred: 4 folders + 4 files
+        for name in ["S1", "S2", "S3", "S4"]:
+            Folder.objects.create(
+                owner=self.user, parent=root, name=name, is_starred=True
+            )
+        for i in range(4):
+            FileObject.objects.create(
+                owner=self.user,
+                folder=root,
+                original_name=f"star-{i}.txt",
+                object_key=f"users/{self.user.pk}/files/star-{i}.txt",
+                mime_type="text/plain",
+                size=50,
+                is_starred=True,
+                status=FileObject.Status.COMPLETED,
+            )
+
+        sp1 = self.client.get("/api/drive/starred/?page_size=2")
+        self.assertEqual(sp1.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(sp1.data["folders"]), 2)
+        self.assertEqual(len(sp1.data["files"]), 2)
+        sp2 = self.client.get(
+            f"/api/drive/starred/?page_size=2&target=folders&folders_cursor={sp1.data['pagination']['folders']['next_cursor']}"
+        )
+        self.assertEqual(len(sp2.data["folders"]), 2)
+        self.assertFalse(sp2.data["pagination"]["folders"]["has_more"])
+        sf2 = self.client.get(
+            f"/api/drive/starred/?page_size=2&target=files&files_cursor={sp1.data['pagination']['files']['next_cursor']}"
+        )
+        self.assertEqual(len(sf2.data["files"]), 2)
+        self.assertFalse(sf2.data["pagination"]["files"]["has_more"])
+
+        # Trash: include ties on trashed_at and trashed_at=None (nulls_last)
+        now = timezone.now()
+        t_null_f = Folder.objects.create(
+            owner=self.user, parent=root, name="TNull", is_trashed=True, trashed_at=None
+        )
+        Folder.objects.create(
+            owner=self.user, parent=root, name="TTie1", is_trashed=True, trashed_at=now
+        )
+        Folder.objects.create(
+            owner=self.user, parent=root, name="TTie2", is_trashed=True, trashed_at=now
+        )
+        t_null_file = FileObject.objects.create(
+            owner=self.user,
+            folder=root,
+            original_name="tnull.txt",
+            object_key=f"users/{self.user.pk}/files/tnull.txt",
+            mime_type="text/plain",
+            size=10,
+            is_trashed=True,
+            trashed_at=None,
+            status=FileObject.Status.COMPLETED,
+        )
+        FileObject.objects.create(
+            owner=self.user,
+            folder=root,
+            original_name="ttie1.txt",
+            object_key=f"users/{self.user.pk}/files/ttie1.txt",
+            mime_type="text/plain",
+            size=10,
+            is_trashed=True,
+            trashed_at=now,
+            status=FileObject.Status.COMPLETED,
+        )
+        FileObject.objects.create(
+            owner=self.user,
+            folder=root,
+            original_name="ttie2.txt",
+            object_key=f"users/{self.user.pk}/files/ttie2.txt",
+            mime_type="text/plain",
+            size=10,
+            is_trashed=True,
+            trashed_at=now,
+            status=FileObject.Status.COMPLETED,
+        )
+
+        # Traverse all trashed folders page_size=1
+        trash_folder_ids = []
+        cursor = None
+        while True:
+            url = "/api/drive/trash/?page_size=1&target=folders" + (
+                f"&folders_cursor={cursor}" if cursor else ""
+            )
+            tr = self.client.get(url)
+            self.assertEqual(tr.status_code, status.HTTP_200_OK)
+            trash_folder_ids.extend(f["id"] for f in tr.data["folders"])
+            meta = tr.data["pagination"]["folders"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(len(trash_folder_ids), 3)
+        self.assertEqual(len(set(trash_folder_ids)), 3)
+        self.assertEqual(trash_folder_ids[-1], str(t_null_f.id))
+
+        trash_file_ids = []
+        cursor = None
+        while True:
+            url = "/api/drive/trash/?page_size=1&target=files" + (
+                f"&files_cursor={cursor}" if cursor else ""
+            )
+            tr = self.client.get(url)
+            self.assertEqual(tr.status_code, status.HTTP_200_OK)
+            trash_file_ids.extend(f["id"] for f in tr.data["files"])
+            meta = tr.data["pagination"]["files"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(len(trash_file_ids), 3)
+        self.assertEqual(len(set(trash_file_ids)), 3)
+        self.assertEqual(trash_file_ids[-1], str(t_null_file.id))
+
+        # Folder tree: root first, alphabetical afterwards, exclude_folder_id respected
+        excluded = Folder.objects.create(owner=self.user, parent=root, name="ExcludeMe")
+        tree_ids = []
+        tree_names = []
+        cursor = None
+        while True:
+            url = f"/api/drive/folders/tree/?page_size=2&exclude_folder_id={excluded.id}" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            tr = self.client.get(url)
+            self.assertEqual(tr.status_code, status.HTTP_200_OK)
+            tree_ids.extend(f["id"] for f in tr.data["folders"])
+            tree_names.extend(f["name"] for f in tr.data["folders"])
+            meta = tr.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(tree_names[0], "My Drive")
+        self.assertEqual(tree_names[1:], ["S1", "S2", "S3", "S4"])
+        self.assertNotIn(str(excluded.id), tree_ids)
+
+    def test_cursor_pagination_public_shared_folder_and_owner_share_links(self):
+        from datetime import timedelta
+
+        root_res = self.client.get("/api/drive/folders/root/")
+        root = Folder.objects.get(pk=root_res.data["folder"]["id"])
+        shared = Folder.objects.create(owner=self.user, parent=root, name="SharedRoot")
+
+        for name in ["SubA", "SubB", "SubC"]:
+            Folder.objects.create(owner=self.user, parent=shared, name=name)
+        files = []
+        for i in range(3):
+            files.append(
+                FileObject.objects.create(
+                    owner=self.user,
+                    folder=shared,
+                    original_name=f"shared-{i}.txt",
+                    object_key=f"users/{self.user.pk}/files/shared-{i}.txt",
+                    mime_type="text/plain",
+                    size=20 + i,
+                    status=FileObject.Status.COMPLETED,
+                )
+            )
+
+        token = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(shared.id), "password": "pw1"},
+            format="json",
+        ).data["token"]
+
+        anon = APIClient()
+        unlock = anon.post(
+            f"/api/drive/share/public/{token}/verify/?page_size=2",
+            {"password": "pw1"},
+            format="json",
+        )
+        self.assertEqual(unlock.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(unlock.data["folders"]), 2)
+        self.assertEqual(len(unlock.data["files"]), 2)
+        self.assertTrue(unlock.data["pagination"]["folders"]["has_more"])
+        self.assertTrue(unlock.data["pagination"]["files"]["has_more"])
+
+        headers = {"HTTP_X_SHARE_UNLOCK_TOKEN": unlock.data["unlock_token"]}
+        next_folders = anon.get(
+            f"/api/drive/share/public/{token}/?page_size=2&target=folders&folders_cursor={unlock.data['pagination']['folders']['next_cursor']}",
+            **headers,
+        )
+        self.assertEqual(next_folders.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(next_folders.data["folders"]), 1)
+        self.assertEqual(next_folders.data["files"], [])
+        self.assertFalse(next_folders.data["pagination"]["folders"]["has_more"])
+
+        next_files = anon.get(
+            f"/api/drive/share/public/{token}/?page_size=2&target=files&files_cursor={unlock.data['pagination']['files']['next_cursor']}",
+            **headers,
+        )
+        self.assertEqual(next_files.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(next_files.data["files"]), 1)
+        self.assertEqual(next_files.data["folders"], [])
+        self.assertFalse(next_files.data["pagination"]["files"]["has_more"])
+
+        # Owner share links: create 3 more links (1 expired, 1 revoked, 1 active with different name)
+        l_exp = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(files[0].id), "expires_in": 3600},
+            format="json",
+        ).data["link"]["id"]
+        ShareLink.objects.filter(pk=l_exp).update(
+            expires_at=timezone.now() - timedelta(minutes=1)
+        )
+        l_rev = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(files[1].id)},
+            format="json",
+        ).data["link"]["id"]
+        ShareLink.objects.filter(pk=l_rev).update(revoked_at=timezone.now())
+        self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(files[2].id)},
+            format="json",
+        )
+
+        # Traverse all owner links with page_size=2
+        seen_links = []
+        cursor = None
+        summary = None
+        while True:
+            url = "/api/drive/share/public/?include_inactive=1&page_size=2" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            summary = res.data["summary"]
+            seen_links.extend(item["id"] for item in res.data["links"])
+            meta = res.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+
+        self.assertEqual(len(seen_links), 4)
+        self.assertEqual(len(set(seen_links)), 4)
+        self.assertEqual(
+            summary,
+            {
+                "all": 4,
+                "active": 2,
+                "expired": 1,
+                "revoked": 1,
+                "trashed": 0,
+                "password_protected": 1,
+            },
+        )
+
+        # Filter by status and q
+        exp_only = self.client.get(
+            "/api/drive/share/public/?include_inactive=1&status=expired"
+        )
+        self.assertEqual(exp_only.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(exp_only.data["links"]), 1)
+        self.assertEqual(exp_only.data["links"][0]["status"], "expired")
+
+        q_only = self.client.get(
+            "/api/drive/share/public/?include_inactive=1&q=shared-2"
+        )
+        self.assertEqual(q_only.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(q_only.data["links"]), 1)
+        self.assertEqual(q_only.data["links"][0]["item_name"], "shared-2.txt")

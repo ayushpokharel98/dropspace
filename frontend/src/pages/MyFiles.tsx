@@ -23,6 +23,7 @@ import {
   getFolderContents,
   searchDrive,
 } from "../../services/DriveService";
+import { mergeUniqueById } from "../../services/fileUtils";
 import type {
   BreadcrumbItem,
   DriveFile,
@@ -46,6 +47,12 @@ const MyFiles = () => {
   const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([]);
   const [folders, setFolders] = useState<DriveFolder[]>([]);
   const [files, setFiles] = useState<DriveFile[]>([]);
+  const [foldersCursor, setFoldersCursor] = useState<string | null>(null);
+  const [foldersHasMore, setFoldersHasMore] = useState(false);
+  const [loadingMoreFolders, setLoadingMoreFolders] = useState(false);
+  const [filesCursor, setFilesCursor] = useState<string | null>(null);
+  const [filesHasMore, setFilesHasMore] = useState(false);
+  const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [showCreateFolder, setShowCreateFolder] = useState(false);
@@ -60,12 +67,20 @@ const MyFiles = () => {
         const res = await searchDrive(searchQuery);
         setFolders(res.folders);
         setFiles(res.files);
+        setFoldersCursor(null);
+        setFoldersHasMore(false);
+        setFilesCursor(null);
+        setFilesHasMore(false);
       } else {
         const res = await getFolderContents(folderId);
         setCurrentFolder(res.folder);
         setBreadcrumbs(res.breadcrumbs);
         setFolders(res.folders);
         setFiles(res.files);
+        setFoldersCursor(res.pagination.folders.next_cursor);
+        setFoldersHasMore(res.pagination.folders.has_more);
+        setFilesCursor(res.pagination.files.next_cursor);
+        setFilesHasMore(res.pagination.files.has_more);
         setStorage(res.storage);
       }
     } catch {
@@ -74,6 +89,42 @@ const MyFiles = () => {
       setLoading(false);
     }
   }, [folderId, searchQuery, setStorage, showError]);
+
+  const handleLoadMoreFolders = useCallback(async () => {
+    if (searchQuery || !foldersCursor || loadingMoreFolders) return;
+    setLoadingMoreFolders(true);
+    try {
+      const res = await getFolderContents(folderId, {
+        target: "folders",
+        folders_cursor: foldersCursor,
+      });
+      setFolders((prev) => mergeUniqueById(prev, res.folders));
+      setFoldersCursor(res.pagination.folders.next_cursor);
+      setFoldersHasMore(res.pagination.folders.has_more);
+    } catch {
+      showError("Failed to load more folders.");
+    } finally {
+      setLoadingMoreFolders(false);
+    }
+  }, [folderId, searchQuery, foldersCursor, loadingMoreFolders, showError]);
+
+  const handleLoadMoreFiles = useCallback(async () => {
+    if (searchQuery || !filesCursor || loadingMoreFiles) return;
+    setLoadingMoreFiles(true);
+    try {
+      const res = await getFolderContents(folderId, {
+        target: "files",
+        files_cursor: filesCursor,
+      });
+      setFiles((prev) => mergeUniqueById(prev, res.files));
+      setFilesCursor(res.pagination.files.next_cursor);
+      setFilesHasMore(res.pagination.files.has_more);
+    } catch {
+      showError("Failed to load more files.");
+    } finally {
+      setLoadingMoreFiles(false);
+    }
+  }, [folderId, searchQuery, filesCursor, loadingMoreFiles, showError]);
 
   useEffect(() => {
     void loadData();
@@ -292,6 +343,12 @@ const MyFiles = () => {
           files={files}
           viewMode={viewMode}
           showLocationBadge={Boolean(searchQuery)}
+          foldersHasMore={!searchQuery && foldersHasMore}
+          loadingMoreFolders={loadingMoreFolders}
+          onLoadMoreFolders={() => void handleLoadMoreFolders()}
+          filesHasMore={!searchQuery && filesHasMore}
+          loadingMoreFiles={loadingMoreFiles}
+          onLoadMoreFiles={() => void handleLoadMoreFiles()}
           {...actions}
         />
       )}
