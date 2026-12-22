@@ -3,6 +3,7 @@ import {
   Cloud,
   HardDrive,
   Home,
+  Link2,
   Settings,
   Star,
   Trash,
@@ -35,6 +36,11 @@ const Sidebar = () => {
       link: "/sharedwithme",
     },
     {
+      name: isMobile ? "Links" : "Shared links",
+      Icon: Link2,
+      link: "/shared-links",
+    },
+    {
       name: "Recent",
       Icon: Clock,
       link: "/recent",
@@ -65,7 +71,7 @@ const Sidebar = () => {
 
   return isMobile ? (
     <footer className="fixed bottom-2 z-30 flex w-full items-center justify-center text-xs">
-      <div className="grid w-[92%] grid-cols-5 gap-1.5 rounded-2xl border border-line bg-slate-100/95 p-2 backdrop-blur-md dark:bg-raised/90">
+      <div className="grid w-[92%] grid-cols-6 gap-1 rounded-2xl border border-line bg-slate-100/95 p-2 backdrop-blur-md dark:bg-raised/90">
         {sideBarComponents
           .filter((ele) => !ele.hiddenForMobile)
           .map((ele) => (

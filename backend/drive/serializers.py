@@ -1,6 +1,7 @@
+from django.urls import reverse
+from django.utils import timezone
 from rest_framework import serializers
 from drive.models import FileObject, Folder, ShareLink
-from django.urls import reverse
 from drive.crypto import ShareTokenDecryptionError, decrypt_share_token
 
 class FolderSerializer(serializers.ModelSerializer):
@@ -186,6 +187,11 @@ class PublicShareLinkSerializer(serializers.ModelSerializer):
 
 class OwnerShareLinkSerializer(PublicShareLinkSerializer):
     token = serializers.SerializerMethodField()
+    item_name = serializers.SerializerMethodField()
+    item_mime_type = serializers.SerializerMethodField()
+    item_size = serializers.SerializerMethodField()
+    item_is_trashed = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
 
     class Meta(PublicShareLinkSerializer.Meta):
         fields = [
@@ -196,6 +202,11 @@ class OwnerShareLinkSerializer(PublicShareLinkSerializer):
             "shared_folder",
             "shared_file",
             "item_type",
+            "item_name",
+            "item_mime_type",
+            "item_size",
+            "item_is_trashed",
+            "status",
             "is_active",
             "is_password_protected",
             "allow_download",
@@ -204,6 +215,37 @@ class OwnerShareLinkSerializer(PublicShareLinkSerializer):
             "created_at",
         ]
         read_only_fields = fields
+
+    def get_item_name(self, obj) -> str | None:
+        if obj.shared_folder_id and obj.shared_folder:
+            return obj.shared_folder.name
+        if obj.shared_file_id and obj.shared_file:
+            return obj.shared_file.original_name
+        return None
+
+    def get_item_mime_type(self, obj) -> str | None:
+        if obj.shared_file_id and obj.shared_file:
+            return obj.shared_file.mime_type
+        return None
+
+    def get_item_size(self, obj) -> int | None:
+        if obj.shared_file_id and obj.shared_file:
+            return int(obj.shared_file.size)
+        return None
+
+    def get_item_is_trashed(self, obj) -> bool:
+        target = obj.target
+        return bool(target and target.is_trashed)
+
+    def get_status(self, obj) -> str:
+        if obj.revoked_at is not None:
+            return "revoked"
+        target = obj.target
+        if target is None or target.is_trashed:
+            return "trashed"
+        if obj.expires_at and obj.expires_at <= timezone.now():
+            return "expired"
+        return "active"
 
     def get_token(self, obj) -> str | None:
         request = self.context.get("request")
@@ -275,3 +317,28 @@ class VerifyPublicLinkPasswordSerializer(serializers.Serializer):
         trim_whitespace=False,
         max_length=128,
     )
+
+
+class UpdateOwnerShareLinkSerializer(serializers.Serializer):
+    allow_download = serializers.BooleanField(required=False)
+    password = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        write_only=True,
+        max_length=128,
+    )
+    expires_in = serializers.IntegerField(
+        required=False,
+        allow_null=True,
+        min_value=1,
+    )
+
+    def validate_password(self, value):
+        if value is None or value == "":
+            return None
+        if not value.strip():
+            raise serializers.ValidationError(
+                "Password cannot consist solely of whitespace."
+            )
+        return value

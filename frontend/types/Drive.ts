@@ -206,6 +206,8 @@ export interface PublicShareVerifyResponse extends PublicShareDetailResponse {
   unlock_token: string;
 }
 
+export type ShareLinkStatus = "active" | "expired" | "revoked" | "trashed";
+
 export interface OwnerShareLink {
   id: string;
   token: string | null;
@@ -214,6 +216,11 @@ export interface OwnerShareLink {
   shared_folder: string | null;
   shared_file: string | null;
   item_type?: "folder" | "file";
+  item_name?: string | null;
+  item_mime_type?: string | null;
+  item_size?: number | null;
+  item_is_trashed?: boolean;
+  status?: ShareLinkStatus;
   is_active: boolean;
   is_password_protected: boolean;
   allow_download: boolean;

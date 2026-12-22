@@ -210,9 +210,51 @@ export async function abortUpload(
 export async function getOwnerShareLinks(params: {
   folder_id?: string;
   file_id?: string;
-}): Promise<{ links: OwnerShareLink[] }> {
+  include_inactive?: boolean;
+} = {}): Promise<{ links: OwnerShareLink[] }> {
+  const query: Record<string, string> = {};
+  if (params.folder_id) query.folder_id = params.folder_id;
+  if (params.file_id) query.file_id = params.file_id;
+  if (params.include_inactive) query.include_inactive = "1";
+
   return apiFetch<{ links: OwnerShareLink[] }>("/drive/share/public/", {
-    params,
+    params: Object.keys(query).length > 0 ? query : undefined,
+  });
+}
+
+export async function updateOwnerShareLink(
+  linkId: string,
+  payload: {
+    allow_download?: boolean;
+    password?: string | null;
+    expires_in?: number | null;
+  },
+): Promise<{ detail: string; link: OwnerShareLink }> {
+  return apiFetch<{ detail: string; link: OwnerShareLink }>(
+    `/drive/share/links/${linkId}/`,
+    {
+      method: "PATCH",
+      data: payload,
+    },
+  );
+}
+
+export async function revokeOwnerShareLink(
+  linkId: string,
+): Promise<{ detail: string; link: OwnerShareLink }> {
+  return apiFetch<{ detail: string; link: OwnerShareLink }>(
+    `/drive/share/links/${linkId}/revoke/`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export async function deleteOwnerShareLink(
+  linkId: string,
+): Promise<{ detail: string }> {
+  return apiFetch<{ detail: string }>(`/drive/share/links/${linkId}/`, {
+    method: "DELETE",
   });
 }
 

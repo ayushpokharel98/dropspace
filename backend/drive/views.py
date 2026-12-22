@@ -26,6 +26,7 @@ from drive.serializers import (
     PublicSharedFileSerializer,
     PublicSharedFolderSerializer,
     CreatePublicLinkSerializer,
+    UpdateOwnerShareLinkSerializer,
     VerifyPublicLinkPasswordSerializer,
 )
 from drive.services import (
@@ -471,10 +472,16 @@ class CreatePublicLinkView(BaseDriveView):
         if folder_uuid and file_uuid:
             raise ValidationError("Provide either a folder ID or a file ID, not both.")
 
+        include_inactive = request.query_params.get("include_inactive") in {
+            "1",
+            "true",
+            "True",
+        }
         links = DrivePublicShareService.list_owner_links(
             request.user,
             shared_folder_id=folder_uuid,
             shared_file_id=file_uuid,
+            include_inactive=include_inactive,
         )
         return Response(
             {
@@ -520,6 +527,58 @@ class CreatePublicLinkView(BaseDriveView):
                 "link": link_data,
             },
             status=status.HTTP_201_CREATED,
+        )
+
+
+class OwnerShareLinkDetailView(BaseDriveView):
+    def patch(self, request, link_id: UUID):
+        serializer = UpdateOwnerShareLinkSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            link = DrivePublicShareService.update_owner_link(
+                request.user,
+                link_id=link_id,
+                allow_download=data.get("allow_download"),
+                update_password="password" in data,
+                password=data.get("password"),
+                update_expires="expires_in" in data,
+                expires_in=(
+                    timedelta(seconds=data["expires_in"])
+                    if data.get("expires_in") is not None
+                    else None
+                ),
+            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+
+        return Response(
+            {
+                "detail": "Share link updated.",
+                "link": OwnerShareLinkSerializer(
+                    link,
+                    context={"request": request},
+                ).data,
+            }
+        )
+
+    def delete(self, request, link_id: UUID):
+        DrivePublicShareService.delete_owner_link(request.user, link_id=link_id)
+        return Response({"detail": "Share link deleted."})
+
+
+class OwnerShareLinkRevokeView(BaseDriveView):
+    def post(self, request, link_id: UUID):
+        link = DrivePublicShareService.revoke_owner_link(request.user, link_id=link_id)
+        return Response(
+            {
+                "detail": "Share link revoked.",
+                "link": OwnerShareLinkSerializer(
+                    link,
+                    context={"request": request},
+                ).data,
+            }
         )
 
 

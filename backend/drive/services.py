@@ -1313,6 +1313,7 @@ class DrivePublicShareService:
         *,
         shared_folder_id: UUID | None = None,
         shared_file_id: UUID | None = None,
+        include_inactive: bool = False,
     ) -> list[ShareLink]:
         if shared_folder_id and shared_file_id:
             raise ValidationError("Provide either a folder or a file, not both.")
@@ -1321,15 +1322,91 @@ class DrivePublicShareService:
             ShareLink.objects.select_related(
                 "created_by", "shared_folder", "shared_file"
             )
-            .filter(created_by=user, revoked_at__isnull=True)
+            .filter(created_by=user)
             .order_by("-created_at")
         )
+        if not include_inactive:
+            qs = qs.filter(revoked_at__isnull=True)
         if shared_folder_id:
             qs = qs.filter(shared_folder_id=shared_folder_id)
         elif shared_file_id:
             qs = qs.filter(shared_file_id=shared_file_id)
 
+        if include_inactive:
+            return list(qs)
         return [link for link in qs if link.is_active]
+
+    @staticmethod
+    @transaction.atomic
+    def update_owner_link(
+        user,
+        *,
+        link_id: UUID,
+        allow_download: bool | None = None,
+        update_password: bool = False,
+        password: str | None = None,
+        update_expires: bool = False,
+        expires_in: timedelta | None = None,
+    ) -> ShareLink:
+        link = (
+            ShareLink.objects.select_for_update(of=("self",))
+            .select_related("created_by", "shared_folder", "shared_file")
+            .filter(created_by=user, pk=link_id)
+            .first()
+        )
+        if link is None:
+            raise NotFound("Share link not found.")
+        if link.revoked_at is not None:
+            raise ValidationError({"detail": "Revoked share links cannot be updated."})
+
+        update_fields: list[str] = []
+        if allow_download is not None:
+            link.allow_download = allow_download
+            update_fields.append("allow_download")
+
+        if update_password:
+            link.password = make_password(password) if password else None
+            update_fields.append("password")
+
+        if update_expires:
+            if expires_in is not None and expires_in <= timedelta(0):
+                raise ValidationError("Expiration must be a positive duration.")
+            link.expires_at = (
+                timezone.now() + expires_in if expires_in is not None else None
+            )
+            update_fields.append("expires_at")
+
+        if update_fields:
+            link.save(update_fields=update_fields)
+        return link
+
+    @staticmethod
+    @transaction.atomic
+    def revoke_owner_link(user, *, link_id: UUID) -> ShareLink:
+        link = (
+            ShareLink.objects.select_for_update(of=("self",))
+            .select_related("created_by", "shared_folder", "shared_file")
+            .filter(created_by=user, pk=link_id)
+            .first()
+        )
+        if link is None:
+            raise NotFound("Share link not found.")
+        if link.revoked_at is None:
+            link.revoked_at = timezone.now()
+            link.save(update_fields=["revoked_at"])
+        return link
+
+    @staticmethod
+    @transaction.atomic
+    def delete_owner_link(user, *, link_id: UUID) -> None:
+        link = (
+            ShareLink.objects.select_for_update()
+            .filter(created_by=user, pk=link_id)
+            .first()
+        )
+        if link is None:
+            raise NotFound("Share link not found.")
+        link.delete()
 
     @staticmethod
     def get_active_link_by_token(raw_token: str) -> ShareLink:

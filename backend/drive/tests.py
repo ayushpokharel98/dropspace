@@ -770,3 +770,139 @@ class DriveSystemTests(TestCase):
             ).status_code,
             status.HTTP_403_FORBIDDEN,
         )
+
+    @patch("drive.services.generate_download_url", return_value="https://s3.local/dl")
+    def test_owner_share_links_tracking_update_revoke_and_delete(self, _mock_dl_url):
+        from datetime import timedelta
+
+        active_file = self._create_sample_file(name="active.pdf")
+        expired_file = self._create_sample_file(name="expired.pdf")
+        revoked_file = self._create_sample_file(name="revoked.pdf")
+        trashed_file = self._create_sample_file(name="trashed.pdf")
+
+        active_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(active_file.id), "allow_download": True},
+            format="json",
+        )
+        expired_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(expired_file.id), "expires_in": 3600},
+            format="json",
+        )
+        revoked_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(revoked_file.id)},
+            format="json",
+        )
+        trashed_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(trashed_file.id)},
+            format="json",
+        )
+
+        # Force states for expired, revoked, and trashed links
+        ShareLink.objects.filter(pk=expired_res.data["link"]["id"]).update(
+            expires_at=timezone.now() - timedelta(minutes=5)
+        )
+        ShareLink.objects.filter(pk=revoked_res.data["link"]["id"]).update(
+            revoked_at=timezone.now()
+        )
+        trashed_file.is_trashed = True
+        trashed_file.save(update_fields=["is_trashed"])
+
+        # Default GET returns only active links
+        active_only = self.client.get("/api/drive/share/public/")
+        self.assertEqual(active_only.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(active_only.data["links"]), 1)
+        self.assertEqual(active_only.data["links"][0]["status"], "active")
+
+        # include_inactive=1 returns all 4 links with accurate statuses & item metadata
+        all_res = self.client.get("/api/drive/share/public/?include_inactive=1")
+        self.assertEqual(all_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(all_res.data["links"]), 4)
+        by_name = {item["item_name"]: item for item in all_res.data["links"]}
+        self.assertEqual(by_name["active.pdf"]["status"], "active")
+        self.assertEqual(by_name["active.pdf"]["item_mime_type"], "application/pdf")
+        self.assertEqual(by_name["active.pdf"]["item_size"], 2048)
+        self.assertFalse(by_name["active.pdf"]["item_is_trashed"])
+        self.assertEqual(by_name["expired.pdf"]["status"], "expired")
+        self.assertEqual(by_name["revoked.pdf"]["status"], "revoked")
+        self.assertEqual(by_name["trashed.pdf"]["status"], "trashed")
+        self.assertTrue(by_name["trashed.pdf"]["item_is_trashed"])
+
+        # Toggle allow_download via PATCH and verify immediate enforcement
+        active_link_id = active_res.data["link"]["id"]
+        active_token = active_res.data["token"]
+        anon_client = APIClient()
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{active_token}/download/"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+
+        patch_res = self.client.patch(
+            f"/api/drive/share/links/{active_link_id}/",
+            {"allow_download": False},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(patch_res.data["link"]["allow_download"])
+        self.assertEqual(
+            anon_client.get(
+                f"/api/drive/share/public/{active_token}/download/"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Updating a revoked link is rejected with 400
+        revoked_link_id = revoked_res.data["link"]["id"]
+        self.assertEqual(
+            self.client.patch(
+                f"/api/drive/share/links/{revoked_link_id}/",
+                {"allow_download": False},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Owner isolation: Bob cannot update, revoke, or delete Alice's links
+        bob_client = APIClient()
+        bob_client.force_authenticate(user=self.other_user)
+        self.assertEqual(
+            bob_client.patch(
+                f"/api/drive/share/links/{active_link_id}/",
+                {"allow_download": True},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            bob_client.post(
+                f"/api/drive/share/links/{active_link_id}/revoke/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            bob_client.delete(
+                f"/api/drive/share/links/{active_link_id}/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Revoke active link -> status revoked & public endpoint returns 404
+        revoke_res = self.client.post(
+            f"/api/drive/share/links/{active_link_id}/revoke/"
+        )
+        self.assertEqual(revoke_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(revoke_res.data["link"]["status"], "revoked")
+        self.assertEqual(
+            anon_client.get(f"/api/drive/share/public/{active_token}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Delete link removes it from database
+        del_res = self.client.delete(f"/api/drive/share/links/{active_link_id}/")
+        self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(ShareLink.objects.filter(pk=active_link_id).exists())

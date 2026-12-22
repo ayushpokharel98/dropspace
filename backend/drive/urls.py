@@ -21,6 +21,8 @@ from drive.views import (
     UploadPartsStatusView,
     UploadPartUrlsView,
     CreatePublicLinkView,
+    OwnerShareLinkDetailView,
+    OwnerShareLinkRevokeView,
     PublicShareLinkDetailView,
     PublicShareLinkVerifyView,
     PublicShareLinkPreviewView,
@@ -100,6 +102,16 @@ urlpatterns = [
     ),
     # Sharing with Links
     path("share/public/", CreatePublicLinkView.as_view(), name="share_public_link"),
+    path(
+        "share/links/<uuid:link_id>/",
+        OwnerShareLinkDetailView.as_view(),
+        name="owner_share_link_detail",
+    ),
+    path(
+        "share/links/<uuid:link_id>/revoke/",
+        OwnerShareLinkRevokeView.as_view(),
+        name="owner_share_link_revoke",
+    ),
     path(
         "share/public/<str:raw_token>/",
         PublicShareLinkDetailView.as_view(),
