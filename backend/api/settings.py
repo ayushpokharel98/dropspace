@@ -217,6 +217,11 @@ REST_FRAMEWORK = {
         "resend_verification": "3/hour",
         "password_reset": "5/hour",
         "email_change": "5/day",
+        "share_user_search": "60/min",
+        "share_create": "30/min",
+        "share_bulk": "10/min",
+        "share_update": "60/min",
+        "share_revoke": "60/min",
     },
 }
 

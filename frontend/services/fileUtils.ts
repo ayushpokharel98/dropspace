@@ -197,7 +197,7 @@ export const isSafeInlineNativeMime = (mimeType: string): boolean => {
   );
 };
 
-export function mergeUniqueById<T extends { id: string }>(
+export function mergeUniqueById<T extends { id: string | number }>(
   prev: T[],
   next: T[],
 ): T[] {

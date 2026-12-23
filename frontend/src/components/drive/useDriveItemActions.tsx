@@ -18,8 +18,8 @@ import {
   FilePreviewModal,
   MoveItemModal,
   RenameModal,
-  ShareItemModal,
 } from "./DriveModals";
+import { ShareItemModal } from "./ShareItemModal";
 
 type ActiveRename =
   | { type: "folder"; item: DriveFolder }
@@ -183,12 +183,11 @@ export function useDriveItemActions(onChanged: () => void) {
         itemId={shareTarget?.item.id ?? ""}
         onClose={() => setShareTarget(null)}
         onCopied={() => success("Copied share link to clipboard")}
-        onSubmit={async (payload) => {
+        onSharesChanged={notifyChange}
+        onSubmitPublic={async (payload) => {
           const res = await shareDriveItem(payload);
           success(
-            payload.mode === "public"
-              ? `Created share link for "${shareTarget?.item.name ?? "item"}"`
-              : `Shared "${shareTarget?.item.name ?? "item"}" with ${payload.recipient}`,
+            `Created share link for "${shareTarget?.item.name ?? "item"}"`,
           );
           return res;
         }}
@@ -199,6 +198,16 @@ export function useDriveItemActions(onChanged: () => void) {
         filename={previewFile?.name ?? ""}
         mimeType={previewFile?.mime_type ?? ""}
         previewUrl={previewUrl}
+        onShare={
+          previewFile
+            ? () => {
+                const fileToShare = previewFile;
+                setPreviewFile(null);
+                setPreviewUrl(null);
+                setShareTarget({ type: "file", item: fileToShare });
+              }
+            : undefined
+        }
         onDownload={() => {
           if (previewFile) void handleDownloadFile(previewFile);
         }}

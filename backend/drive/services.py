@@ -13,7 +13,8 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import BooleanField, Count, Exists, OuterRef, Q, Sum, Value
+from django.db.models.functions import Lower
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from django.contrib.auth.hashers import make_password, check_password
@@ -37,7 +38,7 @@ from api.storage import (
     list_uploaded_parts,
 )
 from drive.crypto import encrypt_share_token
-from drive.models import FileObject, Folder, ShareLink
+from drive.models import FileObject, Folder, ShareLink, UserShare
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
@@ -1739,103 +1740,963 @@ class DrivePublicShareService:
             raise PermissionDenied("Downloads are disabled for this share link.")
 
         target_folder = cls.resolve_shared_folder(shared_link, folder_id)
-        active_folders = cls._collect_active_descendant_folders(target_folder)
-        folder_ids = list(active_folders.keys())
+        return _build_folder_zip_stream(target_folder)
 
-        files = list(
-            FileObject.objects.filter(
-                owner_id=shared_link.created_by_id,
-                folder_id__in=folder_ids,
-                status=FileObject.Status.COMPLETED,
+
+# ------------------------------------------------------------------
+# Shared Helpers for User & Public Sharing
+# ------------------------------------------------------------------
+
+
+def _collect_active_descendant_folders(root_folder: Folder) -> dict[UUID, Folder]:
+    active: dict[UUID, Folder] = {root_folder.pk: root_folder}
+    frontier: list[UUID] = [root_folder.pk]
+
+    while frontier:
+        children = list(
+            Folder.objects.filter(
+                owner_id=root_folder.owner_id,
+                parent_id__in=frontier,
                 is_trashed=False,
-            ).order_by("folder_id", "original_name")
+            ).order_by("name")
+        )
+        next_frontier: list[UUID] = []
+        for child in children:
+            if child.pk not in active:
+                active[child.pk] = child
+                next_frontier.append(child.pk)
+        frontier = next_frontier
+
+    return active
+
+
+def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]:
+    active_folders = _collect_active_descendant_folders(target_folder)
+    folder_ids = list(active_folders.keys())
+
+    files = list(
+        FileObject.objects.filter(
+            owner_id=target_folder.owner_id,
+            folder_id__in=folder_ids,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+        ).order_by("folder_id", "original_name")
+    )
+
+    max_zip_bytes = int(
+        getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)
+    )
+    total_bytes = sum(int(f.size or 0) for f in files)
+    if total_bytes > max_zip_bytes:
+        raise ValidationError(
+            {
+                "detail": (
+                    "Folder exceeds the maximum size for ZIP download. "
+                    "Please download files individually."
+                )
+            }
         )
 
-        max_zip_bytes = int(
-            getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)
+    root_segment = _sanitize_zip_segment(target_folder.name, fallback="folder")
+
+    folder_rel_paths: dict[UUID, str] = {target_folder.pk: root_segment}
+    used_dir_paths: set[str] = {root_segment.lower()}
+
+    for fid, folder_obj in active_folders.items():
+        if fid == target_folder.pk:
+            continue
+        parent_path = folder_rel_paths.get(folder_obj.parent_id, root_segment)
+        seg = _sanitize_zip_segment(folder_obj.name, fallback="folder")
+        rel_dir = _deduplicate_zip_path(
+            f"{parent_path}/{seg}",
+            used_dir_paths,
+            is_dir=True,
         )
-        total_bytes = sum(int(f.size or 0) for f in files)
-        if total_bytes > max_zip_bytes:
+        folder_rel_paths[fid] = rel_dir
+
+    non_empty_folder_ids: set[UUID] = set()
+    for f in files:
+        curr_id: UUID | None = f.folder_id
+        while curr_id is not None and curr_id not in non_empty_folder_ids:
+            non_empty_folder_ids.add(curr_id)
+            if curr_id == target_folder.pk:
+                break
+            curr_folder = active_folders.get(curr_id)
+            curr_id = curr_folder.parent_id if curr_folder else None
+
+    tmp = tempfile.TemporaryFile()
+    try:
+        used_file_paths: set[str] = set()
+        with zipfile.ZipFile(tmp, mode="w", allowZip64=True) as zf:
+            for fid, rel_dir in folder_rel_paths.items():
+                if fid not in non_empty_folder_ids:
+                    zf.writestr(f"{rel_dir}/", b"")
+
+            for file_obj in files:
+                dir_path = folder_rel_paths.get(file_obj.folder_id, root_segment)
+                leaf = _sanitize_zip_segment(file_obj.original_name, fallback="file")
+                arcname = _deduplicate_zip_path(
+                    f"{dir_path}/{leaf}",
+                    used_file_paths,
+                    is_dir=False,
+                )
+                ext = extract_safe_extension(file_obj.original_name).lstrip(".")
+                compress_type = (
+                    zipfile.ZIP_STORED
+                    if ext in ALREADY_COMPRESSED_EXTENSIONS
+                    else zipfile.ZIP_DEFLATED
+                )
+                zinfo = zipfile.ZipInfo(filename=arcname)
+                zinfo.compress_type = compress_type
+                body = get_object_body(file_obj.object_key)
+                try:
+                    with zf.open(zinfo, mode="w") as dest:
+                        while True:
+                            chunk = body.read(ZIP_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            dest.write(chunk)
+                finally:
+                    close_fn = getattr(body, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+        size = tmp.tell()
+        tmp.seek(0)
+        return tmp, f"{root_segment}.zip", size
+    except Exception:
+        tmp.close()
+        raise
+
+
+def _has_trashed_ancestor(folder: Folder | None, owner_id: int) -> bool:
+    current = folder
+    seen: set[UUID] = set()
+    steps = 0
+    while current is not None and steps <= MAX_FOLDER_DEPTH + 1:
+        if current.pk in seen:
+            return True
+        seen.add(current.pk)
+        if current.is_trashed or current.owner_id != owner_id:
+            return True
+        if current.parent_id is None:
+            return False
+        current = current.parent
+        steps += 1
+    return False
+
+
+# ------------------------------------------------------------------
+# User-to-User Sharing Service (Permission-based, zero duplication)
+# ------------------------------------------------------------------
+
+
+class DriveUserShareService:
+    MAX_RECIPIENTS_PER_REQUEST = 25
+
+    @staticmethod
+    def _owner_share_status_filters(now) -> dict[str, Q]:
+        not_revoked = Q(revoked_at__isnull=True)
+        target_missing = Q(shared_folder__isnull=True, shared_file__isnull=True)
+        target_trashed = Q(shared_folder__is_trashed=True) | Q(
+            shared_file__is_trashed=True
+        )
+        is_trashed = target_missing | target_trashed
+        is_expired = Q(expires_at__isnull=False, expires_at__lte=now)
+
+        return {
+            "revoked": Q(revoked_at__isnull=False),
+            "trashed": not_revoked & is_trashed,
+            "expired": not_revoked & ~is_trashed & is_expired,
+            "active": not_revoked & ~is_trashed & ~is_expired,
+        }
+
+    @staticmethod
+    def search_users_for_sharing(
+        user,
+        *,
+        query: str,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+    ):
+        if shared_folder_id and shared_file_id:
+            raise ValidationError("Provide either a folder ID or a file ID, not both.")
+
+        q = (query or "").strip()
+        if len(q) < 2:
+            return User.objects.none()
+
+        qs = (
+            User.objects.filter(is_active=True, is_verified=True)
+            .exclude(pk=user.pk)
+            .filter(
+                Q(username__icontains=q)
+                | Q(email__icontains=q)
+                | Q(first_name__icontains=q)
+                | Q(last_name__icontains=q)
+            )
+            .only(
+                "id",
+                "username",
+                "email",
+                "first_name",
+                "last_name",
+                "profile_picture_key",
+            )
+        )
+
+        now = timezone.now()
+        has_active_expr = Value(False, output_field=BooleanField())
+
+        if shared_folder_id and Folder.objects.filter(
+            pk=shared_folder_id, owner=user
+        ).exists():
+            has_active_expr = Exists(
+                UserShare.objects.filter(
+                    owner=user,
+                    recipient=OuterRef("pk"),
+                    shared_folder_id=shared_folder_id,
+                    revoked_at__isnull=True,
+                ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            )
+        elif shared_file_id and FileObject.objects.filter(
+            pk=shared_file_id, owner=user
+        ).exists():
+            has_active_expr = Exists(
+                UserShare.objects.filter(
+                    owner=user,
+                    recipient=OuterRef("pk"),
+                    shared_file_id=shared_file_id,
+                    revoked_at__isnull=True,
+                ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            )
+
+        return qs.annotate(has_active_share=has_active_expr).order_by("username", "id")
+
+    @classmethod
+    @transaction.atomic
+    def create_shares(
+        cls,
+        user,
+        *,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+        recipient_ids: list[int] | None = None,
+        recipient_identifiers: list[str] | None = None,
+        permission: str = UserShare.Permission.DOWNLOAD,
+        expires_in: timedelta | None = None,
+    ) -> list[UserShare]:
+        if bool(shared_folder_id) == bool(shared_file_id):
+            raise ValidationError("Provide either a folder ID or a file ID, not both.")
+
+        if permission not in UserShare.Permission.values:
+            raise ValidationError({"permission": "Invalid permission level."})
+
+        if expires_in is not None and expires_in <= timedelta(0):
+            raise ValidationError({"expires_in": "Expiration must be a positive duration."})
+
+        shared_folder: Folder | None = None
+        shared_file: FileObject | None = None
+
+        if shared_folder_id:
+            shared_folder = (
+                Folder.objects.select_for_update()
+                .filter(pk=shared_folder_id, owner=user, is_trashed=False)
+                .first()
+            )
+            if shared_folder is None:
+                raise NotFound("Folder not found.")
+            if shared_folder.is_root:
+                raise ValidationError(
+                    {"folder_id": "The root 'My Drive' folder cannot be shared."}
+                )
+            if _has_trashed_ancestor(shared_folder, user.pk):
+                raise NotFound("Folder not found.")
+        else:
+            shared_file = (
+                FileObject.objects.select_for_update(of=("self",))
+                .select_related("folder")
+                .filter(
+                    pk=shared_file_id,
+                    owner=user,
+                    status=FileObject.Status.COMPLETED,
+                    is_trashed=False,
+                )
+                .first()
+            )
+            if shared_file is None or _has_trashed_ancestor(shared_file.folder, user.pk):
+                raise NotFound("File not found.")
+
+        req_ids = list(dict.fromkeys(recipient_ids or []))
+        req_idents = list(
+            dict.fromkeys(item.strip() for item in (recipient_identifiers or []) if item.strip())
+        )
+
+        if not req_ids and not req_idents:
+            raise ValidationError(
+                {"recipients": "Select at least one recipient to share with."}
+            )
+
+        if user.pk in req_ids:
+            raise ValidationError(
+                {"recipients": "You cannot share an item with yourself."}
+            )
+
+        own_username = (user.username or "").lower()
+        own_email = (user.email or "").lower()
+        for ident in req_idents:
+            lowered = ident.lower()
+            if lowered == own_username or lowered == own_email:
+                raise ValidationError(
+                    {"recipients": "You cannot share an item with yourself."}
+                )
+
+        resolved_by_id: dict[int, User] = {}
+        if req_ids:
+            found_by_id = User.objects.filter(
+                pk__in=req_ids,
+                is_active=True,
+                is_verified=True,
+            ).only(
+                "id",
+                "username",
+                "email",
+                "first_name",
+                "last_name",
+                "profile_picture_key",
+            )
+            for u in found_by_id:
+                resolved_by_id[u.pk] = u
+            if len(resolved_by_id) != len(req_ids):
+                raise ValidationError(
+                    {
+                        "recipients": (
+                            "One or more recipients could not be found or are not verified."
+                        )
+                    }
+                )
+
+        resolved_by_ident: dict[str, User] = {}
+        if req_idents:
+            lower_idents = [ident.lower() for ident in req_idents]
+            found_by_ident = list(
+                User.objects.annotate(
+                    _lower_username=Lower("username"),
+                    _lower_email=Lower("email"),
+                )
+                .filter(is_active=True, is_verified=True)
+                .filter(
+                    Q(_lower_username__in=lower_idents)
+                    | Q(_lower_email__in=lower_idents)
+                )
+                .only(
+                    "id",
+                    "username",
+                    "email",
+                    "first_name",
+                    "last_name",
+                    "profile_picture_key",
+                )
+            )
+            lookup_map: dict[str, User] = {}
+            for u in found_by_ident:
+                lookup_map[u.username.lower()] = u
+                lookup_map[u.email.lower()] = u
+
+            missing = [ident for ident in req_idents if ident.lower() not in lookup_map]
+            if missing:
+                raise ValidationError(
+                    {
+                        "recipients": (
+                            "One or more recipients could not be found or are not verified."
+                        )
+                    }
+                )
+            for ident in req_idents:
+                resolved_by_ident[ident.lower()] = lookup_map[ident.lower()]
+
+        ordered_recipients: list[User] = []
+        seen_recipient_ids: set[int] = set()
+        for uid in req_ids:
+            u = resolved_by_id[uid]
+            if u.pk not in seen_recipient_ids:
+                seen_recipient_ids.add(u.pk)
+                ordered_recipients.append(u)
+        for ident in req_idents:
+            u = resolved_by_ident[ident.lower()]
+            if u.pk not in seen_recipient_ids:
+                seen_recipient_ids.add(u.pk)
+                ordered_recipients.append(u)
+
+        if len(ordered_recipients) > cls.MAX_RECIPIENTS_PER_REQUEST:
             raise ValidationError(
                 {
-                    "detail": (
-                        "Folder exceeds the maximum size for ZIP download. "
-                        "Please download files individually."
+                    "recipients": (
+                        f"You can share with at most {cls.MAX_RECIPIENTS_PER_REQUEST} users per request."
                     )
                 }
             )
 
-        root_segment = _sanitize_zip_segment(target_folder.name, fallback="folder")
+        target_filter = (
+            {"shared_folder": shared_folder}
+            if shared_folder is not None
+            else {"shared_file": shared_file}
+        )
+        now = timezone.now()
 
-        folder_rel_paths: dict[UUID, str] = {target_folder.pk: root_segment}
-        used_dir_paths: set[str] = {root_segment.lower()}
-
-        # Build relative paths level-by-level in BFS order guaranteed by dict insertion order
-        for fid, folder_obj in active_folders.items():
-            if fid == target_folder.pk:
-                continue
-            parent_path = folder_rel_paths.get(folder_obj.parent_id, root_segment)
-            seg = _sanitize_zip_segment(folder_obj.name, fallback="folder")
-            rel_dir = _deduplicate_zip_path(
-                f"{parent_path}/{seg}",
-                used_dir_paths,
-                is_dir=True,
+        existing = list(
+            UserShare.objects.select_for_update(of=("self",))
+            .select_related("recipient")
+            .filter(
+                revoked_at__isnull=True,
+                recipient_id__in=seen_recipient_ids,
+                **target_filter,
             )
-            folder_rel_paths[fid] = rel_dir
+        )
 
-        non_empty_folder_ids: set[UUID] = set()
-        for f in files:
-            curr_id: UUID | None = f.folder_id
-            while curr_id is not None and curr_id not in non_empty_folder_ids:
-                non_empty_folder_ids.add(curr_id)
-                if curr_id == target_folder.pk:
-                    break
-                curr_folder = active_folders.get(curr_id)
-                curr_id = curr_folder.parent_id if curr_folder else None
+        expired_ids: list[UUID] = []
+        active_dups: list[UserShare] = []
+        for ex in existing:
+            if ex.expires_at is not None and ex.expires_at <= now:
+                expired_ids.append(ex.pk)
+            else:
+                active_dups.append(ex)
 
-        tmp = tempfile.TemporaryFile()
+        if active_dups:
+            names = ", ".join(f"@{s.recipient.username}" for s in active_dups)
+            raise ValidationError(
+                {"recipients": f"Already shared with {names}."}
+            )
+
+        if expired_ids:
+            UserShare.objects.filter(pk__in=expired_ids).update(
+                revoked_at=now,
+                updated_at=now,
+            )
+
+        expires_at = now + expires_in if expires_in is not None else None
+        created_shares: list[UserShare] = []
         try:
-            used_file_paths: set[str] = set()
-            with zipfile.ZipFile(tmp, mode="w", allowZip64=True) as zf:
-                # Preserve the root folder entry if completely empty, and any empty subfolders
-                for fid, rel_dir in folder_rel_paths.items():
-                    if fid not in non_empty_folder_ids:
-                        zf.writestr(f"{rel_dir}/", b"")
+            with transaction.atomic():
+                for recipient in ordered_recipients:
+                    share = UserShare(
+                        owner=user,
+                        recipient=recipient,
+                        shared_folder=shared_folder,
+                        shared_file=shared_file,
+                        permission=permission,
+                        expires_at=expires_at,
+                    )
+                    share.save()
+                    created_shares.append(share)
+        except IntegrityError as exc:
+            raise ValidationError(
+                {
+                    "recipients": (
+                        "An active share already exists for one or more recipients."
+                    )
+                }
+            ) from exc
 
-                for file_obj in files:
-                    dir_path = folder_rel_paths.get(file_obj.folder_id, root_segment)
-                    leaf = _sanitize_zip_segment(
-                        file_obj.original_name, fallback="file"
-                    )
-                    arcname = _deduplicate_zip_path(
-                        f"{dir_path}/{leaf}",
-                        used_file_paths,
-                        is_dir=False,
-                    )
-                    ext = extract_safe_extension(file_obj.original_name).lstrip(".")
-                    compress_type = (
-                        zipfile.ZIP_STORED
-                        if ext in ALREADY_COMPRESSED_EXTENSIONS
-                        else zipfile.ZIP_DEFLATED
-                    )
-                    zinfo = zipfile.ZipInfo(filename=arcname)
-                    zinfo.compress_type = compress_type
-                    body = get_object_body(file_obj.object_key)
-                    try:
-                        with zf.open(zinfo, mode="w") as dest:
-                            while True:
-                                chunk = body.read(ZIP_CHUNK_SIZE)
-                                if not chunk:
-                                    break
-                                dest.write(chunk)
-                    finally:
-                        close_fn = getattr(body, "close", None)
-                        if callable(close_fn):
-                            close_fn()
+        return created_shares
 
-            size = tmp.tell()
-            tmp.seek(0)
-            return tmp, f"{root_segment}.zip", size
-        except Exception:
-            tmp.close()
-            raise
+    @staticmethod
+    def get_resource_shares_queryset(
+        user,
+        *,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+        include_inactive: bool = False,
+    ):
+        if bool(shared_folder_id) == bool(shared_file_id):
+            raise ValidationError("Provide either a folder ID or a file ID, not both.")
+
+        if shared_folder_id:
+            if not Folder.objects.filter(pk=shared_folder_id, owner=user).exists():
+                raise NotFound("Folder not found.")
+            target_q = Q(shared_folder_id=shared_folder_id)
+        else:
+            if not FileObject.objects.filter(pk=shared_file_id, owner=user).exists():
+                raise NotFound("File not found.")
+            target_q = Q(shared_file_id=shared_file_id)
+
+        qs = (
+            UserShare.objects.select_related(
+                "owner", "recipient", "shared_folder", "shared_file"
+            )
+            .filter(owner=user)
+            .filter(target_q)
+        )
+        if not include_inactive:
+            now = timezone.now()
+            qs = qs.filter(revoked_at__isnull=True).filter(
+                Q(expires_at__isnull=True) | Q(expires_at__gt=now)
+            )
+        return qs.order_by("-created_at", "-id")
+
+    @classmethod
+    def get_shared_by_me_queryset(
+        cls,
+        user,
+        *,
+        include_inactive: bool = True,
+        status_filter: str | None = None,
+        item_type: str | None = None,
+        permission: str | None = None,
+        search_query: str | None = None,
+    ):
+        qs = UserShare.objects.select_related(
+            "owner", "recipient", "shared_folder", "shared_file"
+        ).filter(owner=user)
+
+        filters = cls._owner_share_status_filters(timezone.now())
+        normalized_status = (status_filter or "").strip().lower()
+        if normalized_status and normalized_status != "all":
+            if normalized_status not in filters:
+                raise ValidationError(
+                    {
+                        "status": (
+                            "Must be one of: all, active, expired, revoked, trashed."
+                        )
+                    }
+                )
+            if not include_inactive and normalized_status != "active":
+                return qs.none()
+            qs = qs.filter(filters[normalized_status])
+        elif not include_inactive:
+            qs = qs.filter(filters["active"])
+
+        normalized_type = (item_type or "").strip().lower()
+        if normalized_type:
+            if normalized_type == "folder":
+                qs = qs.filter(shared_folder__isnull=False)
+            elif normalized_type == "file":
+                qs = qs.filter(shared_file__isnull=False)
+            else:
+                raise ValidationError(
+                    {"item_type": "Must be either 'folder' or 'file'."}
+                )
+
+        normalized_perm = (permission or "").strip().lower()
+        if normalized_perm:
+            if normalized_perm not in UserShare.Permission.values:
+                raise ValidationError(
+                    {"permission": "Must be either 'view' or 'download'."}
+                )
+            qs = qs.filter(permission=normalized_perm)
+
+        q = (search_query or "").strip()
+        if q:
+            qs = qs.filter(
+                Q(shared_folder__name__icontains=q)
+                | Q(shared_file__original_name__icontains=q)
+                | Q(recipient__username__icontains=q)
+                | Q(recipient__email__icontains=q)
+                | Q(recipient__first_name__icontains=q)
+                | Q(recipient__last_name__icontains=q)
+            )
+
+        return qs.order_by("-created_at", "-id")
+
+    @classmethod
+    def get_shared_by_me_summary(cls, user) -> dict[str, int]:
+        filters = cls._owner_share_status_filters(timezone.now())
+        agg = UserShare.objects.filter(owner=user).aggregate(
+            all=Count("id"),
+            active=Count("id", filter=filters["active"]),
+            expired=Count("id", filter=filters["expired"]),
+            revoked=Count("id", filter=filters["revoked"]),
+            trashed=Count("id", filter=filters["trashed"]),
+        )
+        return {k: int(v or 0) for k, v in agg.items()}
+
+    @staticmethod
+    def get_shared_with_me_queryset(
+        user,
+        *,
+        item_type: str | None = None,
+        permission: str | None = None,
+        search_query: str | None = None,
+    ):
+        now = timezone.now()
+        qs = (
+            UserShare.objects.select_related(
+                "owner", "recipient", "shared_folder", "shared_file"
+            )
+            .filter(recipient=user, revoked_at__isnull=True)
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            .filter(
+                Q(shared_folder__isnull=False, shared_folder__is_trashed=False)
+                | Q(
+                    shared_file__isnull=False,
+                    shared_file__is_trashed=False,
+                    shared_file__status=FileObject.Status.COMPLETED,
+                )
+            )
+        )
+
+        normalized_type = (item_type or "").strip().lower()
+        if normalized_type:
+            if normalized_type == "folder":
+                qs = qs.filter(shared_folder__isnull=False)
+            elif normalized_type == "file":
+                qs = qs.filter(shared_file__isnull=False)
+            else:
+                raise ValidationError(
+                    {"item_type": "Must be either 'folder' or 'file'."}
+                )
+
+        normalized_perm = (permission or "").strip().lower()
+        if normalized_perm:
+            if normalized_perm not in UserShare.Permission.values:
+                raise ValidationError(
+                    {"permission": "Must be either 'view' or 'download'."}
+                )
+            qs = qs.filter(permission=normalized_perm)
+
+        q = (search_query or "").strip()
+        if q:
+            qs = qs.filter(
+                Q(shared_folder__name__icontains=q)
+                | Q(shared_file__original_name__icontains=q)
+                | Q(owner__username__icontains=q)
+                | Q(owner__email__icontains=q)
+                | Q(owner__first_name__icontains=q)
+                | Q(owner__last_name__icontains=q)
+            )
+
+        return qs.order_by("-created_at", "-id")
+
+    @staticmethod
+    @transaction.atomic
+    def update_share(
+        user,
+        *,
+        share_id: UUID,
+        permission: str | None = None,
+        update_expires: bool = False,
+        expires_in: timedelta | None = None,
+    ) -> UserShare:
+        share = (
+            UserShare.objects.select_for_update(of=("self",))
+            .select_related("owner", "recipient", "shared_folder", "shared_file")
+            .filter(owner=user, pk=share_id)
+            .first()
+        )
+        if share is None:
+            raise NotFound("Share not found.")
+        if share.revoked_at is not None:
+            raise ValidationError({"detail": "Revoked shares cannot be modified."})
+        target = share.target
+        if target is None or target.is_trashed:
+            raise ValidationError(
+                {"detail": "Cannot modify a share for a trashed item."}
+            )
+
+        update_fields: list[str] = ["updated_at"]
+        if permission is not None:
+            if permission not in UserShare.Permission.values:
+                raise ValidationError({"permission": "Invalid permission level."})
+            share.permission = permission
+            update_fields.append("permission")
+
+        if update_expires:
+            if expires_in is not None and expires_in <= timedelta(0):
+                raise ValidationError(
+                    {"expires_in": "Expiration must be a positive duration."}
+                )
+            share.expires_at = (
+                timezone.now() + expires_in if expires_in is not None else None
+            )
+            update_fields.append("expires_at")
+
+        if len(update_fields) > 1:
+            share.save(update_fields=update_fields)
+        return share
+
+    @staticmethod
+    @transaction.atomic
+    def revoke_share(user, *, share_id: UUID) -> UserShare:
+        share = (
+            UserShare.objects.select_for_update(of=("self",))
+            .select_related("owner", "recipient", "shared_folder", "shared_file")
+            .filter(owner=user, pk=share_id)
+            .first()
+        )
+        if share is None:
+            raise NotFound("Share not found.")
+        if share.revoked_at is None:
+            share.revoked_at = timezone.now()
+            share.save(update_fields=["revoked_at", "updated_at"])
+        return share
+
+    @staticmethod
+    @transaction.atomic
+    def delete_share(user, *, share_id: UUID) -> None:
+        share = (
+            UserShare.objects.select_for_update()
+            .filter(owner=user, pk=share_id)
+            .first()
+        )
+        if share is None:
+            raise NotFound("Share not found.")
+        share.delete()
+
+    @staticmethod
+    @transaction.atomic
+    def bulk_revoke_shares(
+        user,
+        *,
+        share_ids: list[UUID] | None = None,
+        shared_folder_id: UUID | None = None,
+        shared_file_id: UUID | None = None,
+    ) -> int:
+        now = timezone.now()
+        if share_ids:
+            unique_ids = list(dict.fromkeys(share_ids))
+            owned_count = UserShare.objects.filter(
+                owner=user, pk__in=unique_ids
+            ).count()
+            if owned_count != len(unique_ids):
+                raise NotFound("One or more shares were not found.")
+            return UserShare.objects.filter(
+                owner=user,
+                pk__in=unique_ids,
+                revoked_at__isnull=True,
+            ).update(revoked_at=now, updated_at=now)
+
+        if shared_folder_id:
+            if not Folder.objects.filter(pk=shared_folder_id, owner=user).exists():
+                raise NotFound("Folder not found.")
+            return UserShare.objects.filter(
+                owner=user,
+                shared_folder_id=shared_folder_id,
+                revoked_at__isnull=True,
+            ).update(revoked_at=now, updated_at=now)
+
+        if shared_file_id:
+            if not FileObject.objects.filter(pk=shared_file_id, owner=user).exists():
+                raise NotFound("File not found.")
+            return UserShare.objects.filter(
+                owner=user,
+                shared_file_id=shared_file_id,
+                revoked_at__isnull=True,
+            ).update(revoked_at=now, updated_at=now)
+
+        raise ValidationError(
+            "Provide exactly one of 'share_ids', 'folder_id', or 'file_id'."
+        )
+
+    @staticmethod
+    def get_accessible_share(user, *, share_id: UUID) -> UserShare:
+        share = (
+            UserShare.objects.select_related(
+                "owner",
+                "recipient",
+                "shared_folder",
+                "shared_file",
+                "shared_file__folder",
+            )
+            .filter(pk=share_id)
+            .filter(Q(recipient=user) | Q(owner=user))
+            .first()
+        )
+        if share is None or not share.is_active:
+            raise NotFound("Shared item not found or access has been revoked.")
+
+        if share.shared_folder_id:
+            if _has_trashed_ancestor(share.shared_folder, share.owner_id):
+                raise NotFound("Shared item not found or access has been revoked.")
+        elif share.shared_file_id:
+            if _has_trashed_ancestor(share.shared_file.folder, share.owner_id):
+                raise NotFound("Shared item not found or access has been revoked.")
+        return share
+
+    @staticmethod
+    def resolve_shared_folder(
+        share: UserShare,
+        folder_id: str | UUID | None = None,
+    ) -> tuple[Folder, list[dict]]:
+        if not share.shared_folder_id:
+            raise NotFound("This share does not reference a folder.")
+
+        root_folder = share.shared_folder
+        if not folder_id:
+            return root_folder, [
+                {
+                    "id": str(root_folder.pk),
+                    "name": root_folder.name,
+                    "is_root": True,
+                }
+            ]
+
+        try:
+            target_uuid = UUID(str(folder_id))
+        except (ValueError, TypeError) as exc:
+            raise NotFound("Folder not found.") from exc
+
+        if target_uuid == root_folder.pk:
+            return root_folder, [
+                {
+                    "id": str(root_folder.pk),
+                    "name": root_folder.name,
+                    "is_root": True,
+                }
+            ]
+
+        target = (
+            Folder.objects.select_related("parent__parent__parent__parent")
+            .filter(
+                pk=target_uuid,
+                owner_id=share.owner_id,
+                is_trashed=False,
+            )
+            .first()
+        )
+        if target is None:
+            raise NotFound("Folder not found.")
+
+        crumbs: list[dict] = []
+        node: Folder | None = target
+        seen: set[UUID] = set()
+        found_root = False
+        steps = 0
+
+        while node is not None and steps <= MAX_FOLDER_DEPTH + 1:
+            if node.pk in seen or node.is_trashed or node.owner_id != share.owner_id:
+                raise NotFound("Folder not found.")
+            seen.add(node.pk)
+            is_root = node.pk == root_folder.pk
+            crumbs.append(
+                {
+                    "id": str(node.pk),
+                    "name": node.name,
+                    "is_root": is_root,
+                }
+            )
+            if is_root:
+                found_root = True
+                break
+            node = node.parent
+            steps += 1
+
+        if not found_root:
+            raise NotFound("Folder not found.")
+
+        crumbs.reverse()
+        return target, crumbs
+
+    @classmethod
+    def resolve_shared_file(
+        cls,
+        share: UserShare,
+        file_id: str | UUID | None = None,
+    ) -> FileObject:
+        if share.shared_file_id:
+            if file_id is not None and str(file_id) != "":
+                try:
+                    requested_uuid = UUID(str(file_id))
+                except (ValueError, TypeError) as exc:
+                    raise NotFound("File not found.") from exc
+                if requested_uuid != share.shared_file_id:
+                    raise NotFound("File not found.")
+            file_obj = share.shared_file
+            if file_obj.is_trashed or file_obj.status != FileObject.Status.COMPLETED:
+                raise NotFound("File not found.")
+            return file_obj
+
+        if not share.shared_folder_id or not file_id:
+            raise NotFound("File not found.")
+
+        try:
+            file_uuid = UUID(str(file_id))
+        except (ValueError, TypeError) as exc:
+            raise NotFound("File not found.") from exc
+
+        file_obj = (
+            FileObject.objects.select_related("folder")
+            .filter(
+                pk=file_uuid,
+                owner_id=share.owner_id,
+                status=FileObject.Status.COMPLETED,
+                is_trashed=False,
+            )
+            .first()
+        )
+        if file_obj is None:
+            raise NotFound("File not found.")
+
+        cls.resolve_shared_folder(share, file_obj.folder_id)
+        return file_obj
+
+    @classmethod
+    def build_shared_preview_url(
+        cls,
+        share: UserShare,
+        *,
+        file_id: str | UUID | None = None,
+        inline: bool = True,
+    ) -> dict:
+        file_obj = cls.resolve_shared_file(share, file_id)
+        if not share.allow_download and not is_file_previewable(file_obj):
+            raise PermissionDenied(
+                "This file cannot be previewed and downloads are disabled for this share."
+            )
+
+        allow_inline = bool(inline and file_obj.mime_type in SAFE_INLINE_MIME_TYPES)
+        safe_content_type = (
+            file_obj.mime_type if allow_inline else "application/octet-stream"
+        )
+        url = generate_download_url(
+            file_obj.object_key,
+            expires_in=300,
+            download_filename=file_obj.original_name,
+            inline=allow_inline,
+            response_content_type=file_obj.mime_type if allow_inline else None,
+        )
+        return {
+            "url": url,
+            "filename": file_obj.original_name,
+            "mime_type": safe_content_type,
+            "inline": allow_inline,
+            "expires_in": 300,
+        }
+
+    @classmethod
+    def build_shared_file_download_url(
+        cls,
+        share: UserShare,
+        *,
+        file_id: str | UUID | None = None,
+    ) -> dict:
+        if not share.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share.")
+
+        file_obj = cls.resolve_shared_file(share, file_id)
+        url = generate_download_url(
+            file_obj.object_key,
+            expires_in=900,
+            download_filename=file_obj.original_name,
+            inline=False,
+            response_content_type=None,
+        )
+        return {
+            "url": url,
+            "filename": file_obj.original_name,
+            "mime_type": "application/octet-stream",
+            "inline": False,
+            "expires_in": 900,
+        }
+
+    @classmethod
+    def build_shared_folder_zip(
+        cls,
+        share: UserShare,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> tuple[BinaryIO, str, int]:
+        if not share.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share.")
+
+        target_folder, _ = cls.resolve_shared_folder(share, folder_id)
+        return _build_folder_zip_stream(target_folder)

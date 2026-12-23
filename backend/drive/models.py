@@ -215,3 +215,174 @@ class ShareLink(models.Model):
         except ObjectDoesNotExist:
             target_name = "<missing>"
         return f"{self.created_by_id}: {target_name}"
+
+
+class UserShare(models.Model):
+    class Permission(models.TextChoices):
+        VIEW = "view", "View only"
+        DOWNLOAD = "download", "View & download"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="outgoing_user_shares",
+    )
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="incoming_user_shares",
+    )
+    shared_folder = models.ForeignKey(
+        "Folder",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="user_shares",
+    )
+    shared_file = models.ForeignKey(
+        "FileObject",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="user_shares",
+    )
+    permission = models.CharField(
+        max_length=16,
+        choices=Permission.choices,
+        default=Permission.DOWNLOAD,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    (Q(shared_folder__isnull=False) & Q(shared_file__isnull=True))
+                    | (Q(shared_folder__isnull=True) & Q(shared_file__isnull=False))
+                ),
+                name="usershare_exactly_one_target",
+            ),
+            models.CheckConstraint(
+                condition=~Q(owner=models.F("recipient")),
+                name="usershare_no_self_share",
+            ),
+            models.UniqueConstraint(
+                fields=["shared_folder", "recipient"],
+                condition=Q(revoked_at__isnull=True, shared_folder__isnull=False),
+                name="unique_active_folder_share_per_recipient",
+            ),
+            models.UniqueConstraint(
+                fields=["shared_file", "recipient"],
+                condition=Q(revoked_at__isnull=True, shared_file__isnull=False),
+                name="unique_active_file_share_per_recipient",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["recipient", "revoked_at", "-created_at", "-id"],
+                name="usershare_recipient_active_idx",
+            ),
+            models.Index(
+                fields=["owner", "revoked_at", "-created_at", "-id"],
+                name="usershare_owner_status_idx",
+            ),
+            models.Index(
+                fields=["owner", "-created_at", "-id"],
+                name="usershare_owner_created_idx",
+            ),
+            models.Index(
+                fields=["shared_folder", "revoked_at", "-created_at"],
+                name="usershare_folder_active_idx",
+            ),
+            models.Index(
+                fields=["shared_file", "revoked_at", "-created_at"],
+                name="usershare_file_active_idx",
+            ),
+            models.Index(
+                fields=["expires_at"],
+                name="usershare_expires_idx",
+            ),
+        ]
+
+    @property
+    def target(self):
+        if self.shared_folder_id:
+            return self.shared_folder
+        if self.shared_file_id:
+            return self.shared_file
+        return None
+
+    @property
+    def item_type(self) -> str:
+        return "folder" if self.shared_folder_id else "file"
+
+    @property
+    def allow_download(self) -> bool:
+        return self.permission == self.Permission.DOWNLOAD
+
+    @property
+    def is_active(self) -> bool:
+        if self.revoked_at is not None:
+            return False
+        if self.expires_at and self.expires_at <= timezone.now():
+            return False
+        target = self.target
+        if target is None or target.is_trashed:
+            return False
+        if self.shared_file_id and target.status != FileObject.Status.COMPLETED:
+            return False
+        return True
+
+    def clean(self):
+        if bool(self.shared_folder_id) == bool(self.shared_file_id):
+            raise ValidationError(
+                "A UserShare must target either a folder or a file, not both."
+            )
+
+        if self.owner_id and self.recipient_id and self.owner_id == self.recipient_id:
+            raise ValidationError("Cannot share a resource with yourself.")
+
+        if self.revoked_at is not None:
+            return
+
+        try:
+            target = self.target
+        except ObjectDoesNotExist:
+            return
+
+        if target is None:
+            return
+
+        if self.owner_id and target.owner_id != self.owner_id:
+            raise ValidationError("Only the resource owner can create a share for it.")
+
+        if target.is_trashed:
+            raise ValidationError(
+                "Cannot create or keep an active share for a trashed item."
+            )
+
+        if self.shared_folder_id and target.is_root:
+            raise ValidationError("The root 'My Drive' folder cannot be shared.")
+
+        if self.shared_file_id and target.status != FileObject.Status.COMPLETED:
+            raise ValidationError("Only completed files can be shared.")
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        try:
+            if self.shared_folder_id:
+                target_name = self.shared_folder.name
+            elif self.shared_file_id:
+                target_name = self.shared_file.original_name
+            else:
+                target_name = "<unlinked>"
+        except ObjectDoesNotExist:
+            target_name = "<missing>"
+        return f"{self.owner_id} -> {self.recipient_id}: {target_name} ({self.permission})"

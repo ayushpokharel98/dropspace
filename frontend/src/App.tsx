@@ -12,6 +12,8 @@ import MainLayout from "./components/Layouts/MainLayout";
 import { VerifyEmail } from "./pages/VerifyEmail";
 import MyFiles from "./pages/MyFiles";
 import SharedWithMe from "./pages/SharedWithMe";
+import SharedWithMeDetail from "./pages/SharedWithMeDetail";
+import SharedByMe from "./pages/SharedByMe";
 import SharedLinks from "./pages/SharedLinks";
 import Recents from "./pages/Recents";
 import Starred from "./pages/Starred";
@@ -39,6 +41,14 @@ const router = createBrowserRouter([
           {
             path: "/sharedwithme",
             Component: SharedWithMe,
+          },
+          {
+            path: "/sharedwithme/:shareId",
+            Component: SharedWithMeDetail,
+          },
+          {
+            path: "/shared-by-me",
+            Component: SharedByMe,
           },
           {
             path: "/shared-links",

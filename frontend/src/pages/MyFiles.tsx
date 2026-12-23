@@ -14,6 +14,7 @@ import {
   List,
   Loader2,
   Search,
+  Share2,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -241,6 +242,17 @@ const MyFiles = () => {
         <div className="flex flex-wrap items-center gap-2">
           {!searchQuery && (
             <>
+              {currentFolder && !currentFolder.is_root && (
+                <button
+                  type="button"
+                  onClick={() => actions.onShareFolder(currentFolder)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-line bg-raised px-3.5 py-2 text-sm font-semibold text-ink transition hover:border-accent/40 hover:text-accent"
+                >
+                  <Share2 className="size-4 text-accent" />
+                  Share
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowCreateFolder(true)}

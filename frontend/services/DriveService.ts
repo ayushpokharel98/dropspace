@@ -1,5 +1,7 @@
 import { apiFetch, publicApiFetch } from "./api";
 import type {
+  CreateUserSharesPayload,
+  CreateUserSharesResponse,
   DownloadUrlResponse,
   DriveFile,
   DriveFolder,
@@ -9,18 +11,25 @@ import type {
   InitiateUploadResponse,
   OwnerShareLink,
   OwnerShareLinksResponse,
+  OwnerUserShare,
+  OwnerUserSharesResponse,
   PublicShareDetailResponse,
   PublicShareVerifyResponse,
   RecentsResponse,
+  RecipientUserSharesResponse,
   SearchDriveResponse,
-  ShareItemPayload,
+  SharedWithMeItemDetailResponse,
   ShareItemResponse,
   ShareLinkStatus,
+  SharePublicPayload,
+  ShareUserSearchResponse,
   StarredContentsResponse,
   StorageUsage,
   TrashContentsResponse,
   UploadedPartInfo,
   UploadPartsStatusResponse,
+  UserSharePermission,
+  UserShareStatus,
 } from "../types/Drive";
 
 export async function getStorageQuota(): Promise<StorageUsage> {
@@ -289,7 +298,7 @@ export async function deleteOwnerShareLink(
 }
 
 export async function shareDriveItem(
-  payload: ShareItemPayload,
+  payload: SharePublicPayload,
 ): Promise<ShareItemResponse> {
   const response = await apiFetch<{
     detail: string;
@@ -302,18 +311,10 @@ export async function shareDriveItem(
 
   const rawToken = response.link?.token ?? response.token;
 
-  if (payload.mode === "public") {
-    return {
-      detail: response.detail || "Link created successfully.",
-      token: rawToken,
-      share_url: `${window.location.origin}/shared/${rawToken}`,
-      link: response.link,
-    };
-  }
-
   return {
-    detail: `Shared with ${payload.recipient}.`,
+    detail: response.detail || "Link created successfully.",
     token: rawToken,
+    share_url: `${window.location.origin}/shared/${rawToken}`,
     link: response.link,
   };
 }
@@ -407,6 +408,217 @@ export async function downloadPublicShareFolderZip(
     {
       params: options?.folderId ? { folder_id: options.folderId } : undefined,
       headers: buildUnlockHeaders(options?.unlockToken),
+      responseType: "blob",
+    },
+  );
+}
+
+// ------------------------------------------------------------------
+// User-to-User Sharing APIs (authenticated, permission-based)
+// ------------------------------------------------------------------
+
+export async function searchUsersForShare(params: {
+  q: string;
+  folder_id?: string;
+  file_id?: string;
+  cursor?: string;
+  page_size?: number;
+}): Promise<ShareUserSearchResponse> {
+  const query: Record<string, string | number> = { q: params.q };
+  if (params.folder_id) query.folder_id = params.folder_id;
+  if (params.file_id) query.file_id = params.file_id;
+  if (params.cursor) query.cursor = params.cursor;
+  if (params.page_size) query.page_size = params.page_size;
+
+  return apiFetch<ShareUserSearchResponse>("/drive/share/users/search/", {
+    params: query,
+  });
+}
+
+export async function createUserShares(
+  payload: CreateUserSharesPayload,
+): Promise<CreateUserSharesResponse> {
+  return apiFetch<CreateUserSharesResponse>("/drive/share/users/", {
+    method: "POST",
+    data: payload,
+  });
+}
+
+export async function getResourceShareAccess(params: {
+  folder_id?: string;
+  file_id?: string;
+  cursor?: string;
+  page_size?: number;
+  include_inactive?: boolean;
+}): Promise<OwnerUserSharesResponse> {
+  const query: Record<string, string | number> = {};
+  if (params.folder_id) query.folder_id = params.folder_id;
+  if (params.file_id) query.file_id = params.file_id;
+  if (params.cursor) query.cursor = params.cursor;
+  if (params.page_size) query.page_size = params.page_size;
+  if (params.include_inactive) query.include_inactive = "1";
+
+  return apiFetch<OwnerUserSharesResponse>("/drive/share/users/access/", {
+    params: query,
+  });
+}
+
+export async function getSharedWithMe(
+  params: {
+    q?: string;
+    item_type?: "folder" | "file";
+    permission?: UserSharePermission;
+    cursor?: string;
+    page_size?: number;
+  } = {},
+): Promise<RecipientUserSharesResponse> {
+  const query: Record<string, string | number> = {};
+  if (params.q && params.q.trim()) query.q = params.q.trim();
+  if (params.item_type) query.item_type = params.item_type;
+  if (params.permission) query.permission = params.permission;
+  if (params.cursor) query.cursor = params.cursor;
+  if (params.page_size) query.page_size = params.page_size;
+
+  return apiFetch<RecipientUserSharesResponse>("/drive/share/users/with-me/", {
+    params: Object.keys(query).length > 0 ? query : undefined,
+  });
+}
+
+export async function getSharedByMe(
+  params: {
+    status?: UserShareStatus | "all";
+    item_type?: "folder" | "file";
+    permission?: UserSharePermission;
+    q?: string;
+    cursor?: string;
+    page_size?: number;
+  } = {},
+): Promise<OwnerUserSharesResponse> {
+  const query: Record<string, string | number> = { include_inactive: "1" };
+  if (params.status && params.status !== "all") query.status = params.status;
+  if (params.item_type) query.item_type = params.item_type;
+  if (params.permission) query.permission = params.permission;
+  if (params.q && params.q.trim()) query.q = params.q.trim();
+  if (params.cursor) query.cursor = params.cursor;
+  if (params.page_size) query.page_size = params.page_size;
+
+  return apiFetch<OwnerUserSharesResponse>("/drive/share/users/by-me/", {
+    params: query,
+  });
+}
+
+export async function updateUserShare(
+  shareId: string,
+  payload: { permission?: UserSharePermission; expires_in?: number | null },
+): Promise<{ detail: string; share: OwnerUserShare }> {
+  return apiFetch<{ detail: string; share: OwnerUserShare }>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/`,
+    {
+      method: "PATCH",
+      data: payload,
+    },
+  );
+}
+
+export async function revokeUserShare(
+  shareId: string,
+): Promise<{ detail: string; share: OwnerUserShare }> {
+  return apiFetch<{ detail: string; share: OwnerUserShare }>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/revoke/`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export async function deleteUserShare(
+  shareId: string,
+): Promise<{ detail: string }> {
+  return apiFetch<{ detail: string }>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export async function bulkRevokeUserShares(payload: {
+  share_ids?: string[];
+  folder_id?: string;
+  file_id?: string;
+}): Promise<{ detail: string; revoked_count: number }> {
+  return apiFetch<{ detail: string; revoked_count: number }>(
+    "/drive/share/users/bulk-revoke/",
+    {
+      method: "POST",
+      data: payload,
+    },
+  );
+}
+
+export async function getSharedWithMeItemDetail(
+  shareId: string,
+  options?: {
+    folderId?: string;
+    q?: string;
+    foldersCursor?: string;
+    filesCursor?: string;
+    pageSize?: number;
+    target?: "folders" | "files";
+  },
+): Promise<SharedWithMeItemDetailResponse> {
+  const params: Record<string, string | number> = {};
+  if (options?.folderId) params.folder_id = options.folderId;
+  if (options?.q && options.q.trim()) params.q = options.q.trim();
+  if (options?.foldersCursor) params.folders_cursor = options.foldersCursor;
+  if (options?.filesCursor) params.files_cursor = options.filesCursor;
+  if (options?.pageSize) params.page_size = options.pageSize;
+  if (options?.target) params.target = options.target;
+
+  return apiFetch<SharedWithMeItemDetailResponse>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/item/`,
+    {
+      params: Object.keys(params).length > 0 ? params : undefined,
+    },
+  );
+}
+
+export async function getSharedWithMePreviewUrl(
+  shareId: string,
+  options?: { fileId?: string; inline?: boolean },
+): Promise<DownloadUrlResponse> {
+  const params: Record<string, string> = {};
+  if (options?.fileId) params.file_id = options.fileId;
+  if (options?.inline !== undefined) params.inline = options.inline ? "1" : "0";
+
+  return apiFetch<DownloadUrlResponse>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/preview/`,
+    {
+      params: Object.keys(params).length > 0 ? params : undefined,
+    },
+  );
+}
+
+export async function getSharedWithMeDownloadUrl(
+  shareId: string,
+  options?: { fileId?: string },
+): Promise<DownloadUrlResponse> {
+  return apiFetch<DownloadUrlResponse>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/download/`,
+    {
+      params: options?.fileId ? { file_id: options.fileId } : undefined,
+    },
+  );
+}
+
+export async function downloadSharedWithMeFolderZip(
+  shareId: string,
+  options?: { folderId?: string },
+): Promise<Blob> {
+  return apiFetch<Blob>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/download/`,
+    {
+      params: options?.folderId ? { folder_id: options.folderId } : undefined,
       responseType: "blob",
     },
   );

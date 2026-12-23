@@ -1229,3 +1229,963 @@ class DriveSystemTests(TestCase):
         self.assertEqual(q_only.status_code, status.HTTP_200_OK)
         self.assertEqual(len(q_only.data["links"]), 1)
         self.assertEqual(q_only.data["links"][0]["item_name"], "shared-2.txt")
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    DRIVE_USER_QUOTA_BYTES=50 * 1024 * 1024,
+    SHARE_LINK_ENCRYPTION_KEY=TEST_FERNET_KEY,
+)
+class UserToUserSharingTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.alice = User.objects.create_user(
+            username="alice",
+            email="alice@example.com",
+            first_name="Alice",
+            last_name="Smith",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        self.bob = User.objects.create_user(
+            username="bob",
+            email="bob@example.com",
+            first_name="Bob",
+            last_name="Jones",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        self.charlie = User.objects.create_user(
+            username="charlie",
+            email="charlie@example.com",
+            first_name="Charlie",
+            last_name="Brown",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        self.unverified = User.objects.create_user(
+            username="unverified",
+            email="unverified@example.com",
+            first_name="Un",
+            last_name="Verified",
+            password="StrongPassword123!",
+            is_verified=False,
+        )
+        self.alice_root = Folder.objects.create(
+            owner=self.alice, name="My Drive", is_root=True
+        )
+        self.bob_root = Folder.objects.create(
+            owner=self.bob, name="My Drive", is_root=True
+        )
+        self.alice_client = APIClient()
+        self.alice_client.force_authenticate(user=self.alice)
+        self.bob_client = APIClient()
+        self.bob_client.force_authenticate(user=self.bob)
+        self.charlie_client = APIClient()
+        self.charlie_client.force_authenticate(user=self.charlie)
+
+    def _create_file(
+        self,
+        owner=None,
+        folder=None,
+        name="notes.pdf",
+        mime_type="application/pdf",
+        size=1024 * 1024,
+        key_suffix=None,
+    ):
+        owner = owner or self.alice
+        folder = folder or self.alice_root
+        suffix = key_suffix or name
+        return FileObject.objects.create(
+            owner=owner,
+            folder=folder,
+            original_name=name,
+            object_key=f"users/{owner.pk}/files/{suffix}",
+            mime_type=mime_type,
+            size=size,
+            status=FileObject.Status.COMPLETED,
+        )
+
+    def test_share_file_and_folder_multiple_users_no_password_required(self):
+        from drive.models import UserShare
+
+        f = self._create_file(name="design.pdf", size=2 * 1024 * 1024)
+        folder = Folder.objects.create(
+            owner=self.alice, parent=self.alice_root, name="Projects"
+        )
+
+        # Password rejected for user-to-user sharing
+        pw_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(f.id),
+                "recipient_ids": [self.bob.id],
+                "password": "should-not-be-allowed",
+            },
+            format="json",
+        )
+        self.assertEqual(pw_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Share file with Bob and Charlie simultaneously (no password)
+        res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(f.id),
+                "recipient_ids": [self.bob.id, self.charlie.id],
+                "permission": "download",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(res.data["shares"]), 2)
+        self.assertEqual(UserShare.objects.filter(shared_file=f).count(), 2)
+
+        # Share folder by username & email mix
+        folder_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "folder_id": str(folder.id),
+                "recipients": ["bob", "CHARLIE@EXAMPLE.COM"],
+                "permission": "view",
+            },
+            format="json",
+        )
+        self.assertEqual(folder_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(folder_res.data["shares"]), 2)
+
+        # Original ownership and object_key remain untouched
+        f.refresh_from_db()
+        folder.refresh_from_db()
+        self.assertEqual(f.owner_id, self.alice.id)
+        self.assertEqual(folder.owner_id, self.alice.id)
+        self.assertEqual(FileObject.objects.filter(owner=self.bob).count(), 0)
+        self.assertEqual(Folder.objects.filter(owner=self.bob, is_root=False).count(), 0)
+
+    def test_duplicate_prevention_db_constraints_and_reshare_after_revoke(self):
+        from datetime import timedelta
+        from django.db import IntegrityError, transaction
+        from drive.models import UserShare
+
+        f = self._create_file(name="contract.pdf")
+        folder = Folder.objects.create(
+            owner=self.alice, parent=self.alice_root, name="Legal"
+        )
+
+        # Self-share rejected via API
+        self.assertEqual(
+            self.alice_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f.id), "recipient_ids": [self.alice.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Root folder share rejected via API
+        self.assertEqual(
+            self.alice_client.post(
+                "/api/drive/share/users/",
+                {"folder_id": str(self.alice_root.id), "recipient_ids": [self.bob.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # Unverified user rejected
+        self.assertEqual(
+            self.alice_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f.id), "recipient_ids": [self.unverified.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # First share succeeds
+        create_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        share_id = create_res.data["shares"][0]["id"]
+
+        # Duplicate active share rejected by API
+        dup_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # DB-level partial unique constraint blocks raw duplicate active share
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                UserShare.objects.bulk_create(
+                    [
+                        UserShare(
+                            owner=self.alice,
+                            recipient=self.bob,
+                            shared_file=f,
+                            permission=UserShare.Permission.VIEW,
+                        )
+                    ]
+                )
+
+        # DB-level CheckConstraint blocks both file and folder set
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                UserShare.objects.bulk_create(
+                    [
+                        UserShare(
+                            owner=self.alice,
+                            recipient=self.charlie,
+                            shared_file=f,
+                            shared_folder=folder,
+                            permission=UserShare.Permission.VIEW,
+                        )
+                    ]
+                )
+
+        # DB-level CheckConstraint blocks neither file nor folder set
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                UserShare.objects.bulk_create(
+                    [
+                        UserShare(
+                            owner=self.alice,
+                            recipient=self.charlie,
+                            permission=UserShare.Permission.VIEW,
+                        )
+                    ]
+                )
+
+        # DB-level CheckConstraint blocks self-share
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                UserShare.objects.bulk_create(
+                    [
+                        UserShare(
+                            owner=self.alice,
+                            recipient=self.alice,
+                            shared_file=f,
+                            permission=UserShare.Permission.VIEW,
+                        )
+                    ]
+                )
+
+        # Re-sharing succeeds after revocation
+        self.assertEqual(
+            self.alice_client.post(
+                f"/api/drive/share/users/{share_id}/revoke/"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        reshare_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        )
+        self.assertEqual(reshare_res.status_code, status.HTTP_201_CREATED)
+        new_share_id = reshare_res.data["shares"][0]["id"]
+
+        # Re-sharing succeeds after expiration (old expired row auto-revoked)
+        UserShare.objects.filter(pk=new_share_id).update(
+            expires_at=timezone.now() - timedelta(minutes=5)
+        )
+        after_expiry_res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        )
+        self.assertEqual(after_expiry_res.status_code, status.HTTP_201_CREATED)
+
+    def test_unauthorized_sharing_idor_and_recipient_restrictions(self):
+        f = self._create_file(name="secret.pdf")
+        folder = Folder.objects.create(
+            owner=self.alice, parent=self.alice_root, name="SecretDir"
+        )
+
+        # Bob cannot share Alice's file or folder
+        self.assertEqual(
+            self.bob_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f.id), "recipient_ids": [self.charlie.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.post(
+                "/api/drive/share/users/",
+                {"folder_id": str(folder.id), "recipient_ids": [self.charlie.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Alice shares file with Bob
+        share_id = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        ).data["shares"][0]["id"]
+
+        # Bob (recipient) cannot re-share, modify, trash, delete, list access, update, or revoke
+        self.assertEqual(
+            self.bob_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f.id), "recipient_ids": [self.charlie.id]},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/access/?file_id={f.id}"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.patch(
+                f"/api/drive/files/{f.id}/", {"name": "hacked.pdf"}, format="json"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.post(f"/api/drive/files/{f.id}/trash/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.delete(f"/api/drive/files/{f.id}/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.patch(
+                f"/api/drive/share/users/{share_id}/",
+                {"permission": "view"},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.post(
+                f"/api/drive/share/users/{share_id}/revoke/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.delete(
+                f"/api/drive/share/users/{share_id}/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Charlie (third party) cannot access Bob's share ID
+        self.assertEqual(
+            self.charlie_client.get(
+                f"/api/drive/share/users/{share_id}/item/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.charlie_client.get(
+                f"/api/drive/share/users/{share_id}/preview/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.charlie_client.get(
+                f"/api/drive/share/users/{share_id}/download/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    @patch("drive.services.generate_download_url", return_value="https://s3.local/shared")
+    @patch("drive.services.get_object_body")
+    def test_recipient_nested_folder_permissions_revocation_and_trash(
+        self, mock_get_body, _mock_dl_url
+    ):
+        parent_private = Folder.objects.create(
+            owner=self.alice, parent=self.alice_root, name="PrivateParent"
+        )
+        sibling_private = Folder.objects.create(
+            owner=self.alice, parent=parent_private, name="SiblingSecret"
+        )
+        shared_folder = Folder.objects.create(
+            owner=self.alice, parent=parent_private, name="TeamDocs"
+        )
+        sub_folder = Folder.objects.create(
+            owner=self.alice, parent=shared_folder, name="Specs"
+        )
+        trashed_sub = Folder.objects.create(
+            owner=self.alice,
+            parent=shared_folder,
+            name="OldSub",
+            is_trashed=True,
+        )
+        txt_file = self._create_file(
+            folder=sub_folder,
+            name="spec.txt",
+            mime_type="text/plain",
+            size=11,
+            key_suffix="spec.txt",
+        )
+        bin_file = self._create_file(
+            folder=shared_folder,
+            name="app.bin",
+            mime_type="application/octet-stream",
+            size=64,
+            key_suffix="app.bin",
+        )
+        outside_file = self._create_file(
+            folder=sibling_private,
+            name="secret.txt",
+            mime_type="text/plain",
+            size=6,
+            key_suffix="secret.txt",
+        )
+        mock_get_body.side_effect = lambda key: io.BytesIO(b"hello world")
+
+        # Share with download permission
+        share_id = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "folder_id": str(shared_folder.id),
+                "recipient_ids": [self.bob.id],
+                "permission": "download",
+            },
+            format="json",
+        ).data["shares"][0]["id"]
+
+        # Bob sees it in Shared with me
+        with_me = self.bob_client.get("/api/drive/share/users/with-me/")
+        self.assertEqual(with_me.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(with_me.data["shares"]), 1)
+        self.assertEqual(with_me.data["shares"][0]["owner"]["username"], "alice")
+        self.assertEqual(with_me.data["shares"][0]["item_name"], "TeamDocs")
+
+        # Bob browses nested subfolder with scoped breadcrumbs
+        sub_res = self.bob_client.get(
+            f"/api/drive/share/users/{share_id}/item/?folder_id={sub_folder.id}"
+        )
+        self.assertEqual(sub_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [c["name"] for c in sub_res.data["breadcrumbs"]],
+            ["TeamDocs", "Specs"],
+        )
+        self.assertEqual([f["name"] for f in sub_res.data["files"]], ["spec.txt"])
+
+        # Cannot escape to parent, sibling, trashed subfolder, or outside file
+        for bad_folder_id in (parent_private.id, sibling_private.id, trashed_sub.id):
+            self.assertEqual(
+                self.bob_client.get(
+                    f"/api/drive/share/users/{share_id}/item/?folder_id={bad_folder_id}"
+                ).status_code,
+                status.HTTP_404_NOT_FOUND,
+            )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/download/?file_id={outside_file.id}"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Download permission allows ZIP and file downloads
+        zip_res = self.bob_client.get(
+            f"/api/drive/share/users/{share_id}/download/"
+        )
+        self.assertEqual(zip_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(zip_res["Content-Type"], "application/zip")
+        zip_bytes = b"".join(zip_res.streaming_content)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            self.assertIn("TeamDocs/Specs/spec.txt", zf.namelist())
+            self.assertIn("TeamDocs/app.bin", zf.namelist())
+
+        # Downgrade to view-only -> previewable txt ok, binary preview & downloads blocked
+        self.assertEqual(
+            self.alice_client.patch(
+                f"/api/drive/share/users/{share_id}/",
+                {"permission": "view"},
+                format="json",
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/preview/?file_id={txt_file.id}"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/preview/?file_id={bin_file.id}"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/download/?file_id={txt_file.id}"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/download/"
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Trashing an ancestor invalidates recipient access immediately
+        parent_private.is_trashed = True
+        parent_private.save(update_fields=["is_trashed"])
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/item/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        parent_private.is_trashed = False
+        parent_private.save(update_fields=["is_trashed"])
+
+        # Revoking invalidates access immediately and removes from Shared with me
+        self.assertEqual(
+            self.alice_client.post(
+                f"/api/drive/share/users/{share_id}/revoke/"
+            ).status_code,
+            status.HTTP_200_OK,
+        )
+        self.assertEqual(
+            self.bob_client.get("/api/drive/share/users/with-me/").data["shares"], []
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/item/?folder_id={sub_folder.id}"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/preview/?file_id={txt_file.id}"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_bulk_revoke_and_storage_quota_invariance(self):
+        big_file = self._create_file(name="movie.mp4", size=10 * 1024 * 1024)
+        second_file = self._create_file(name="doc.pdf", size=3 * 1024 * 1024)
+
+        alice_before = self.alice_client.get("/api/drive/quota/").data
+        bob_before = self.bob_client.get("/api/drive/quota/").data
+        self.assertEqual(alice_before["used_bytes"], 13 * 1024 * 1024)
+        self.assertEqual(bob_before["used_bytes"], 0)
+
+        s1 = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(big_file.id),
+                "recipient_ids": [self.bob.id, self.charlie.id],
+            },
+            format="json",
+        ).data["shares"]
+        s2 = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(second_file.id),
+                "recipient_ids": [self.bob.id],
+            },
+            format="json",
+        ).data["shares"]
+
+        # Quota unchanged for both owner and recipient while shared
+        self.assertEqual(
+            self.alice_client.get("/api/drive/quota/").data["used_bytes"],
+            alice_before["used_bytes"],
+        )
+        self.assertEqual(
+            self.bob_client.get("/api/drive/quota/").data["used_bytes"],
+            bob_before["used_bytes"],
+        )
+
+        # Bob cannot bulk revoke Alice's shares
+        self.assertEqual(
+            self.bob_client.post(
+                "/api/drive/share/users/bulk-revoke/",
+                {"share_ids": [s1[0]["id"]]},
+                format="json",
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Bulk revoke by file_id
+        bulk_file_res = self.alice_client.post(
+            "/api/drive/share/users/bulk-revoke/",
+            {"file_id": str(big_file.id)},
+            format="json",
+        )
+        self.assertEqual(bulk_file_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_file_res.data["revoked_count"], 2)
+
+        # Bulk revoke by share_ids
+        bulk_ids_res = self.alice_client.post(
+            "/api/drive/share/users/bulk-revoke/",
+            {"share_ids": [s2[0]["id"]]},
+            format="json",
+        )
+        self.assertEqual(bulk_ids_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(bulk_ids_res.data["revoked_count"], 1)
+
+        # Quota still completely unchanged after revocation
+        self.assertEqual(
+            self.alice_client.get("/api/drive/quota/").data["used_bytes"],
+            alice_before["used_bytes"],
+        )
+        self.assertEqual(
+            self.bob_client.get("/api/drive/quota/").data["used_bytes"],
+            bob_before["used_bytes"],
+        )
+
+    def test_expired_shares_hidden_from_recipient_and_shown_in_shared_by_me(self):
+        from datetime import timedelta
+        from drive.models import UserShare
+
+        f = self._create_file(name="temp.pdf")
+        res = self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(f.id),
+                "recipient_ids": [self.bob.id],
+                "expires_in": 3600,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        share_id = res.data["shares"][0]["id"]
+
+        # Force expiration
+        UserShare.objects.filter(pk=share_id).update(
+            expires_at=timezone.now() - timedelta(minutes=1)
+        )
+
+        self.assertEqual(
+            self.bob_client.get("/api/drive/share/users/with-me/").data["shares"], []
+        )
+        self.assertEqual(
+            self.bob_client.get(
+                f"/api/drive/share/users/{share_id}/item/"
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        by_me = self.alice_client.get("/api/drive/share/users/by-me/?status=expired")
+        self.assertEqual(by_me.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(by_me.data["shares"]), 1)
+        self.assertEqual(by_me.data["shares"][0]["status"], "expired")
+        self.assertEqual(by_me.data["summary"]["expired"], 1)
+
+    def test_cursor_pagination_and_n_plus_one_prevention(self):
+        # Create 5 extra verified users for user search pagination
+        extra_users = [
+            User.objects.create_user(
+                username=f"peer{i}",
+                email=f"peer{i}@example.com",
+                first_name="Peer",
+                last_name=f"User{i}",
+                password="StrongPassword123!",
+                is_verified=True,
+            )
+            for i in range(5)
+        ]
+
+        # User search cursor pagination (page_size=2)
+        seen_users = []
+        cursor = None
+        while True:
+            url = "/api/drive/share/users/search/?q=peer&page_size=2" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            res = self.alice_client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            seen_users.extend(u["username"] for u in res.data["users"])
+            # Ensure sensitive fields are omitted
+            for u in res.data["users"]:
+                for secret_field in ("password", "dob", "gender", "last_login", "is_verified"):
+                    self.assertNotIn(secret_field, u)
+            meta = res.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(seen_users, ["peer0", "peer1", "peer2", "peer3", "peer4"])
+
+        # Create 5 files shared with Bob and assert pagination + bounded query count
+        files = [
+            self._create_file(name=f"item-{i}.pdf", key_suffix=f"item-{i}.pdf")
+            for i in range(5)
+        ]
+        for f in files:
+            self.alice_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f.id), "recipient_ids": [self.bob.id]},
+                format="json",
+            )
+        # Share first file with all extra users for access list pagination
+        self.alice_client.post(
+            "/api/drive/share/users/",
+            {
+                "file_id": str(files[0].id),
+                "recipient_ids": [u.id for u in extra_users],
+            },
+            format="json",
+        )
+
+        # Traverse Shared with me (page_size=2)
+        seen_with_me = []
+        cursor = None
+        while True:
+            url = "/api/drive/share/users/with-me/?page_size=2" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            res = self.bob_client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            seen_with_me.extend(s["id"] for s in res.data["shares"])
+            meta = res.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(len(seen_with_me), 5)
+        self.assertEqual(len(set(seen_with_me)), 5)
+
+        # Traverse Shared by me (page_size=3)
+        seen_by_me = []
+        cursor = None
+        while True:
+            url = "/api/drive/share/users/by-me/?page_size=3" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            res = self.alice_client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            seen_by_me.extend(s["id"] for s in res.data["shares"])
+            meta = res.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(len(seen_by_me), 10)
+        self.assertEqual(len(set(seen_by_me)), 10)
+
+        # Traverse Resource access list (page_size=2)
+        seen_access = []
+        cursor = None
+        while True:
+            url = f"/api/drive/share/users/access/?file_id={files[0].id}&page_size=2" + (
+                f"&cursor={cursor}" if cursor else ""
+            )
+            res = self.alice_client.get(url)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            seen_access.extend(s["id"] for s in res.data["shares"])
+            meta = res.data["pagination"]
+            if not meta["has_more"]:
+                break
+            cursor = meta["next_cursor"]
+        self.assertEqual(len(seen_access), 6)
+        self.assertEqual(len(set(seen_access)), 6)
+
+        # Bounded query counts (no N+1)
+        with self.assertNumQueries(1):
+            res = self.bob_client.get("/api/drive/share/users/with-me/?page_size=20")
+            self.assertEqual(len(res.data["shares"]), 5)
+
+        with self.assertNumQueries(2):
+            res = self.alice_client.get("/api/drive/share/users/by-me/?page_size=20")
+            self.assertEqual(len(res.data["shares"]), 10)
+
+        with self.assertNumQueries(2):
+            res = self.alice_client.get(
+                f"/api/drive/share/users/access/?file_id={files[0].id}&page_size=20"
+            )
+            self.assertEqual(len(res.data["shares"]), 6)
+
+    def test_rate_limiting_on_sharing_endpoints(self):
+        from django.core.cache import cache
+        from drive.throttles import (
+            BulkShareThrottle,
+            ShareCreateThrottle,
+            ShareRevokeThrottle,
+            ShareUpdateThrottle,
+            UserSearchThrottle,
+        )
+
+        f1 = self._create_file(name="r1.pdf", key_suffix="r1.pdf")
+        f2 = self._create_file(name="r2.pdf", key_suffix="r2.pdf")
+        share_id = self.alice_client.post(
+            "/api/drive/share/users/",
+            {"file_id": str(f1.id), "recipient_ids": [self.bob.id]},
+            format="json",
+        ).data["shares"][0]["id"]
+
+        # 1. User search throttle
+        cache.clear()
+        with patch.dict(UserSearchThrottle.THROTTLE_RATES, {"share_user_search": "2/min"}):
+            self.assertEqual(
+                self.alice_client.get("/api/drive/share/users/search/?q=bo").status_code,
+                status.HTTP_200_OK,
+            )
+            self.assertEqual(
+                self.alice_client.get("/api/drive/share/users/search/?q=bo").status_code,
+                status.HTTP_200_OK,
+            )
+            self.assertEqual(
+                self.alice_client.get("/api/drive/share/users/search/?q=bo").status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 2. Bulk share throttle
+        cache.clear()
+        with patch.dict(BulkShareThrottle.THROTTLE_RATES, {"share_bulk": "1/min"}):
+            self.assertEqual(
+                self.alice_client.post(
+                    "/api/drive/share/users/",
+                    {
+                        "file_id": str(f2.id),
+                        "recipient_ids": [self.bob.id, self.charlie.id],
+                    },
+                    format="json",
+                ).status_code,
+                status.HTTP_201_CREATED,
+            )
+            self.assertEqual(
+                self.alice_client.post(
+                    "/api/drive/share/users/",
+                    {
+                        "file_id": str(f2.id),
+                        "recipient_ids": [self.bob.id, self.charlie.id],
+                    },
+                    format="json",
+                ).status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 3. Single share create throttle
+        cache.clear()
+        with patch.dict(ShareCreateThrottle.THROTTLE_RATES, {"share_create": "1/min"}):
+            self.alice_client.post(
+                "/api/drive/share/users/",
+                {"file_id": str(f1.id), "recipient_ids": [self.charlie.id]},
+                format="json",
+            )
+            self.assertEqual(
+                self.alice_client.post(
+                    "/api/drive/share/users/",
+                    {"file_id": str(f1.id), "recipient_ids": [self.charlie.id]},
+                    format="json",
+                ).status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 4. Permission update throttle
+        cache.clear()
+        with patch.dict(ShareUpdateThrottle.THROTTLE_RATES, {"share_update": "1/min"}):
+            self.assertEqual(
+                self.alice_client.patch(
+                    f"/api/drive/share/users/{share_id}/",
+                    {"permission": "view"},
+                    format="json",
+                ).status_code,
+                status.HTTP_200_OK,
+            )
+            self.assertEqual(
+                self.alice_client.patch(
+                    f"/api/drive/share/users/{share_id}/",
+                    {"permission": "download"},
+                    format="json",
+                ).status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 5. Revoke throttle
+        cache.clear()
+        with patch.dict(ShareRevokeThrottle.THROTTLE_RATES, {"share_revoke": "1/min"}):
+            self.assertEqual(
+                self.alice_client.post(
+                    f"/api/drive/share/users/{share_id}/revoke/"
+                ).status_code,
+                status.HTTP_200_OK,
+            )
+            self.assertEqual(
+                self.alice_client.post(
+                    f"/api/drive/share/users/{share_id}/revoke/"
+                ).status_code,
+                status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+
+from django.test import TransactionTestCase
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    DRIVE_USER_QUOTA_BYTES=50 * 1024 * 1024,
+    SHARE_LINK_ENCRYPTION_KEY=TEST_FERNET_KEY,
+)
+class UserToUserSharingConcurrencyTests(TransactionTestCase):
+    def test_concurrent_share_creation_creates_single_active_share(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.db import connections
+        from rest_framework.exceptions import ValidationError as DrfValidationError
+        from drive.models import UserShare
+        from drive.services import DriveUserShareService
+
+        alice = User.objects.create_user(
+            username="conc_alice",
+            email="conc_alice@example.com",
+            first_name="Alice",
+            last_name="Concurrent",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        bob = User.objects.create_user(
+            username="conc_bob",
+            email="conc_bob@example.com",
+            first_name="Bob",
+            last_name="Concurrent",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        root = Folder.objects.create(owner=alice, name="My Drive", is_root=True)
+        shared_file = FileObject.objects.create(
+            owner=alice,
+            folder=root,
+            original_name="race.pdf",
+            object_key=f"users/{alice.pk}/files/race.pdf",
+            mime_type="application/pdf",
+            size=1024,
+            status=FileObject.Status.COMPLETED,
+        )
+
+        def attempt_share(_):
+            try:
+                DriveUserShareService.create_shares(
+                    alice,
+                    shared_file_id=shared_file.id,
+                    recipient_ids=[bob.id],
+                )
+                return "created"
+            except DrfValidationError:
+                return "duplicate"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            outcomes = list(executor.map(attempt_share, range(4)))
+
+        self.assertEqual(outcomes.count("created"), 1)
+        self.assertEqual(outcomes.count("duplicate"), 3)
+        self.assertEqual(
+            UserShare.objects.filter(
+                shared_file=shared_file,
+                recipient=bob,
+                revoked_at__isnull=True,
+            ).count(),
+            1,
+        )

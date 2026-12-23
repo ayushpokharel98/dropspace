@@ -31,6 +31,7 @@ import type {
   OwnerShareLinksSummary,
   ShareLinkStatus,
 } from "../../types/Drive";
+import { ShareSectionTabs } from "../components/drive/ShareSectionTabs";
 import { ConfirmDangerModal } from "../components/drive/DriveModals";
 import { useToast } from "../contexts/ToastContext";
 import { useUploads } from "../contexts/UploadContext";
@@ -241,6 +242,8 @@ const SharedLinks = () => {
           Refresh
         </button>
       </div>
+
+      <ShareSectionTabs />
 
       {/* Summary Stats */}
       <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">

@@ -27,6 +27,17 @@ from drive.views import (
     PublicShareLinkVerifyView,
     PublicShareLinkPreviewView,
     PublicShareLinkDownloadView,
+    ShareUserSearchView,
+    UserShareCreateView,
+    ResourceShareAccessListView,
+    SharedWithMeListView,
+    SharedByMeListView,
+    OwnerUserShareDetailView,
+    OwnerUserShareRevokeView,
+    OwnerUserShareBulkRevokeView,
+    SharedWithMeItemDetailView,
+    SharedWithMePreviewView,
+    SharedWithMeDownloadView,
 )
 
 urlpatterns = [
@@ -131,5 +142,61 @@ urlpatterns = [
         "share/public/<str:raw_token>/download/",
         PublicShareLinkDownloadView.as_view(),
         name="share_public_link_download",
+    ),
+    # User-to-User Sharing (Permission-based, no password required)
+    path(
+        "share/users/",
+        UserShareCreateView.as_view(),
+        name="share_user_create",
+    ),
+    path(
+        "share/users/search/",
+        ShareUserSearchView.as_view(),
+        name="share_user_search",
+    ),
+    path(
+        "share/users/access/",
+        ResourceShareAccessListView.as_view(),
+        name="share_user_access_list",
+    ),
+    path(
+        "share/users/with-me/",
+        SharedWithMeListView.as_view(),
+        name="share_with_me_list",
+    ),
+    path(
+        "share/users/by-me/",
+        SharedByMeListView.as_view(),
+        name="share_by_me_list",
+    ),
+    path(
+        "share/users/bulk-revoke/",
+        OwnerUserShareBulkRevokeView.as_view(),
+        name="share_user_bulk_revoke",
+    ),
+    path(
+        "share/users/<uuid:share_id>/",
+        OwnerUserShareDetailView.as_view(),
+        name="share_user_detail",
+    ),
+    path(
+        "share/users/<uuid:share_id>/revoke/",
+        OwnerUserShareRevokeView.as_view(),
+        name="share_user_revoke",
+    ),
+    path(
+        "share/users/<uuid:share_id>/item/",
+        SharedWithMeItemDetailView.as_view(),
+        name="share_with_me_item",
+    ),
+    path(
+        "share/users/<uuid:share_id>/preview/",
+        SharedWithMePreviewView.as_view(),
+        name="share_with_me_preview",
+    ),
+    path(
+        "share/users/<uuid:share_id>/download/",
+        SharedWithMeDownloadView.as_view(),
+        name="share_with_me_download",
     ),
 ]

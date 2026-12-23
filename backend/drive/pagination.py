@@ -59,6 +59,14 @@ SHARE_LINK_SPEC: tuple[CursorField, ...] = (
     CursorField("created_at", desc=True),
     CursorField("id", desc=True),
 )
+USER_SHARE_SPEC: tuple[CursorField, ...] = (
+    CursorField("created_at", desc=True),
+    CursorField("id", desc=True),
+)
+USER_SEARCH_SPEC: tuple[CursorField, ...] = (
+    CursorField("username", desc=False),
+    CursorField("id", desc=False),
+)
 
 
 def parse_page_size(

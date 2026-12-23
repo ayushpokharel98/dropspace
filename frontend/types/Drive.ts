@@ -180,16 +180,7 @@ export interface SharePublicPayload {
   allow_download?: boolean;
 }
 
-export interface ShareUserPayload {
-  mode: "user";
-  folder_id?: string | null;
-  file_id?: string | null;
-  recipient: string;
-  password?: string | null;
-  expires_in?: number | null;
-}
-
-export type ShareItemPayload = SharePublicPayload | ShareUserPayload;
+export type ShareItemPayload = SharePublicPayload;
 
 export interface PublicShareLink {
   id: string;
@@ -276,4 +267,112 @@ export interface ShareItemResponse {
   token: string;
   share_url?: string;
   link?: OwnerShareLink;
+}
+
+// ------------------------------------------------------------------
+// User-to-User Sharing Types
+// ------------------------------------------------------------------
+
+export type UserSharePermission = "view" | "download";
+
+export type UserShareStatus = "active" | "expired" | "revoked" | "trashed";
+
+export interface ShareUserSummary {
+  id: number;
+  username: string;
+  email: string;
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  profile_picture: string | null;
+}
+
+export interface ShareUserSearchResult extends ShareUserSummary {
+  has_active_share: boolean;
+}
+
+export interface ShareUserSearchResponse {
+  users: ShareUserSearchResult[];
+  pagination: CursorPaginationMeta;
+}
+
+export interface OwnerUserShare {
+  id: string;
+  owner: ShareUserSummary;
+  recipient: ShareUserSummary;
+  shared_folder: string | null;
+  shared_file: string | null;
+  item_type: "folder" | "file";
+  item_name: string | null;
+  item_mime_type: string | null;
+  item_size: number | null;
+  item_is_trashed: boolean;
+  permission: UserSharePermission;
+  allow_download: boolean;
+  status: UserShareStatus;
+  is_active: boolean;
+  expires_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RecipientUserShare {
+  id: string;
+  owner: ShareUserSummary;
+  shared_folder: string | null;
+  shared_file: string | null;
+  item_type: "folder" | "file";
+  item_name: string | null;
+  item_mime_type: string | null;
+  item_size: number | null;
+  item_updated_at: string | null;
+  permission: UserSharePermission;
+  allow_download: boolean;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface OwnerUserSharesSummary {
+  all: number;
+  active: number;
+  expired: number;
+  revoked: number;
+  trashed: number;
+}
+
+export interface OwnerUserSharesResponse {
+  shares: OwnerUserShare[];
+  pagination: CursorPaginationMeta;
+  summary?: OwnerUserSharesSummary;
+}
+
+export interface RecipientUserSharesResponse {
+  shares: RecipientUserShare[];
+  pagination: CursorPaginationMeta;
+}
+
+export interface CreateUserSharesPayload {
+  folder_id?: string | null;
+  file_id?: string | null;
+  recipient_ids: number[];
+  permission: UserSharePermission;
+  expires_in?: number | null;
+}
+
+export interface CreateUserSharesResponse {
+  detail: string;
+  shares: OwnerUserShare[];
+}
+
+export interface SharedWithMeItemDetailResponse {
+  share: RecipientUserShare;
+  item_type: "folder" | "file";
+  file?: PublicSharedFile;
+  root_folder?: PublicSharedFolder;
+  folder?: PublicSharedFolder;
+  breadcrumbs?: BreadcrumbItem[];
+  folders?: PublicSharedFolder[];
+  files?: PublicSharedFile[];
+  pagination?: DualCursorPaginationMeta;
 }

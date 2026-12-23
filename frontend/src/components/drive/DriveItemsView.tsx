@@ -160,7 +160,7 @@ export const DriveItemsView = ({
                   />
                   <MenuAction
                     icon={Share}
-                    label="Share to…"
+                    label="Share…"
                     onClick={() => {
                       setOpenMenuId(null);
                       onShareFolder(folder);
@@ -274,7 +274,7 @@ export const DriveItemsView = ({
                     />
                     <MenuAction
                       icon={Share}
-                      label="Share to…"
+                      label="Share…"
                       onClick={() => {
                         setOpenMenuId(null);
                         onShareFile(file);
@@ -400,7 +400,7 @@ export const DriveItemsView = ({
                     />
                     <MenuAction
                       icon={Share}
-                      label="Share to…"
+                      label="Share…"
                       onClick={() => {
                         setOpenMenuId(null);
                         onShareFolder(folder);
@@ -523,7 +523,7 @@ export const DriveItemsView = ({
                         />
                         <MenuAction
                           icon={Share}
-                          label="Share to…"
+                          label="Share…"
                           onClick={() => {
                             setOpenMenuId(null);
                             onShareFile(file);

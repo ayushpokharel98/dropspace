@@ -1,5 +1,5 @@
 from django.contrib import admin
-from drive.models import FileObject, Folder, ShareLink
+from drive.models import FileObject, Folder, ShareLink, UserShare
 
 
 @admin.register(Folder)
@@ -46,3 +46,29 @@ class ShareLinkAdmin(admin.ModelAdmin):
         "shared_file__original_name",
     )
     exclude = ("token_hash", "token_encrypted", "password")
+
+
+@admin.register(UserShare)
+class UserShareAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "owner",
+        "recipient",
+        "shared_folder",
+        "shared_file",
+        "permission",
+        "is_active",
+        "expires_at",
+        "revoked_at",
+        "created_at",
+    )
+    list_filter = ("permission", "revoked_at", "expires_at", "created_at")
+    search_fields = (
+        "owner__email",
+        "owner__username",
+        "recipient__email",
+        "recipient__username",
+        "shared_folder__name",
+        "shared_file__original_name",
+    )
+    raw_id_fields = ("owner", "recipient", "shared_folder", "shared_file")

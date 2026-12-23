@@ -5,6 +5,7 @@ import {
   Home,
   Link2,
   Settings,
+  Share2,
   Star,
   Trash,
   Users,
@@ -34,6 +35,12 @@ const Sidebar = () => {
       name: isMobile ? "Shared" : "Shared with me",
       Icon: Users,
       link: "/sharedwithme",
+    },
+    {
+      name: "Shared by me",
+      Icon: Share2,
+      link: "/shared-by-me",
+      hiddenForMobile: true,
     },
     {
       name: isMobile ? "Links" : "Shared links",
