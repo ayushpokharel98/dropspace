@@ -13,23 +13,29 @@ const Recents = () => {
   const [files, setFiles] = useState<DriveFile[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const loadRecent = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getRecentFiles();
-      setFiles(res.files);
-    } catch {
-      showError("Failed to load Recent files.");
-    } finally {
-      setLoading(false);
-    }
-  }, [showError]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const loadRecent = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
 
   useEffect(() => {
-    void loadRecent();
-  }, [loadRecent, driveVersion]);
+    let active = true;
+    getRecentFiles()
+      .then((res) => {
+        if (active) setFiles(res.files);
+      })
+      .catch(() => {
+        if (active) showError("Failed to load Recent files.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showError, driveVersion, refreshTick]);
 
-  const actions = useDriveItemActions(() => void loadRecent());
+  const actions = useDriveItemActions(() => loadRecent());
 
   return (
     <div className="flex-1 overflow-y-auto p-4 pb-24 sm:p-6 sm:pb-10">

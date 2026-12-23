@@ -2,15 +2,16 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db.models import Q
-from django.http import FileResponse
+from django.http import StreamingHttpResponse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from api.storage import StorageError, sanitize_disposition_filename
-from drive.models import FileObject, Folder, ShareLink
+from api.storage import StorageError, generate_download_url, sanitize_disposition_filename
+from drive.models import FileObject, Folder, ShareLink, ZipExportJob
 from drive.pagination import (
     FILE_CREATED_SPEC,
     FILE_UPDATED_SPEC,
@@ -21,6 +22,7 @@ from drive.pagination import (
     USER_SEARCH_SPEC,
     USER_SHARE_SPEC,
     CursorPage,
+    compute_filter_context_hash,
     paginate_queryset_cursor,
     parse_dual_target,
     parse_page_size,
@@ -52,17 +54,25 @@ from drive.serializers import (
 from drive.services import (
     DriveFileService,
     DriveFolderService,
+    DrivePublicShareService,
     DriveUploadService,
     DriveUserShareService,
+    ZipBusyError,
     collect_descendant_folder_ids,
     get_breadcrumbs,
     get_or_create_root_folder,
     get_storage_usage,
     resolve_folder_for_user,
-    DrivePublicShareService,
 )
 from drive.throttles import (
     BulkShareThrottle,
+    DriveSearchThrottle,
+    OwnerPublicLinkThrottle,
+    PublicShareDownloadThrottle,
+    PublicShareReadThrottle,
+    PublicShareVerifyIPThrottle,
+    PublicShareVerifyTokenThrottle,
+    PublicShareZipThrottle,
     ShareCreateThrottle,
     ShareRevokeThrottle,
     ShareUpdateThrottle,
@@ -86,6 +96,7 @@ def _paginate_dual_collections(
     files_spec,
     default_page_size: int = 50,
     max_page_size: int = 100,
+    context_key: str | None = None,
 ) -> tuple[CursorPage, CursorPage]:
     target = parse_dual_target(request)
     page_size = parse_page_size(
@@ -109,6 +120,7 @@ def _paginate_dual_collections(
             cursor=request.query_params.get("folders_cursor"),
             page_size=page_size,
             cursor_param="folders_cursor",
+            context_key=context_key,
         )
 
     if target == "folders":
@@ -120,6 +132,7 @@ def _paginate_dual_collections(
             cursor=request.query_params.get("files_cursor"),
             page_size=page_size,
             cursor_param="files_cursor",
+            context_key=context_key,
         )
 
     return folders_page, files_page
@@ -359,45 +372,76 @@ class StarredListView(BaseDriveView):
 
 class RecentsListView(BaseDriveView):
     def get(self, request):
-        files = (
-            FileObject.objects.select_related("folder")
-            .filter(
-                owner=request.user,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=False,
-            )
-            .order_by("-updated_at")[:50]
+        files = FileObject.objects.select_related("folder").filter(
+            owner=request.user,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
         )
-        return Response({"files": FileObjectSerializer(files, many=True).data})
+        page_size = parse_page_size(request, default=50, max_size=100)
+        page = paginate_queryset_cursor(
+            files,
+            spec=FILE_UPDATED_SPEC,
+            cursor=request.query_params.get("cursor"),
+            page_size=page_size,
+            cursor_param="cursor",
+        )
+        return Response(
+            {
+                "files": FileObjectSerializer(page.items, many=True).data,
+                "pagination": page.to_meta(),
+            }
+        )
 
 
 class SearchDriveView(BaseDriveView):
+    throttle_classes = [DriveSearchThrottle]
+
     def get(self, request):
         query = (request.query_params.get("q") or "").strip()
+        if len(query) > 200:
+            raise ValidationError({"q": "Search query cannot exceed 200 characters."})
         if not query:
-            return Response({"folders": [], "files": []})
+            empty_meta = {"next_cursor": None, "has_more": False, "page_size": 30}
+            return Response(
+                {
+                    "folders": [],
+                    "files": [],
+                    "pagination": {"folders": empty_meta, "files": empty_meta},
+                }
+            )
 
         folders = Folder.objects.filter(
             owner=request.user,
             is_root=False,
             is_trashed=False,
             name__icontains=query,
-        ).order_by("name")[:30]
+        )
 
-        files = (
-            FileObject.objects.select_related("folder")
-            .filter(
-                owner=request.user,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=False,
-                original_name__icontains=query,
-            )
-            .order_by("-updated_at")[:50]
+        files = FileObject.objects.select_related("folder").filter(
+            owner=request.user,
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+            original_name__icontains=query,
+        )
+        context_key = compute_filter_context_hash({"q": query})
+        folders_page, files_page = _paginate_dual_collections(
+            request,
+            folders,
+            files,
+            folders_spec=FOLDER_NAME_SPEC,
+            files_spec=FILE_UPDATED_SPEC,
+            default_page_size=30,
+            max_page_size=100,
+            context_key=context_key,
         )
         return Response(
             {
-                "folders": FolderSerializer(folders, many=True).data,
-                "files": FileObjectSerializer(files, many=True).data,
+                "folders": FolderSerializer(folders_page.items, many=True).data,
+                "files": FileObjectSerializer(files_page.items, many=True).data,
+                "pagination": {
+                    "folders": folders_page.to_meta(),
+                    "files": files_page.to_meta(),
+                },
             }
         )
 
@@ -560,6 +604,11 @@ class UploadAbortView(BaseDriveView):
 
 
 class CreatePublicLinkView(BaseDriveView):
+    def get_throttles(self):
+        if self.request.method == "POST":
+            return [OwnerPublicLinkThrottle()]
+        return super().get_throttles()
+
     def get(self, request):
         raw_folder_id = request.query_params.get("folder_id")
         raw_file_id = request.query_params.get("file_id")
@@ -598,12 +647,22 @@ class CreatePublicLinkView(BaseDriveView):
             search_query=search_query,
         )
         page_size = parse_page_size(request, default=20, max_size=100)
+        links_ctx = compute_filter_context_hash(
+            {
+                "folder_id": folder_uuid,
+                "file_id": file_uuid,
+                "include_inactive": include_inactive,
+                "status": status_filter,
+                "q": search_query,
+            }
+        )
         page = paginate_queryset_cursor(
             links_qs,
             spec=SHARE_LINK_SPEC,
             cursor=request.query_params.get("cursor"),
             page_size=page_size,
             cursor_param="cursor",
+            context_key=links_ctx,
         )
         payload = {
             "links": OwnerShareLinkSerializer(
@@ -657,6 +716,8 @@ class CreatePublicLinkView(BaseDriveView):
 
 
 class OwnerShareLinkDetailView(BaseDriveView):
+    throttle_classes = [OwnerPublicLinkThrottle]
+
     def patch(self, request, link_id: UUID):
         serializer = UpdateOwnerShareLinkSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -695,6 +756,8 @@ class OwnerShareLinkDetailView(BaseDriveView):
 
 
 class OwnerShareLinkRevokeView(BaseDriveView):
+    throttle_classes = [OwnerPublicLinkThrottle]
+
     def post(self, request, link_id: UUID):
         link = DrivePublicShareService.revoke_owner_link(request.user, link_id=link_id)
         return Response(
@@ -709,11 +772,36 @@ class OwnerShareLinkRevokeView(BaseDriveView):
 
 
 def _extract_unlock_token(request) -> str | None:
-    return (
-        request.headers.get("X-Share-Unlock-Token")
-        or request.query_params.get("unlock_token")
-        or None
-    )
+    """Read unlock token strictly from request header (never query string/URL logs)."""
+    return request.headers.get("X-Share-Unlock-Token") or None
+
+
+def _serialize_zip_export_job(job: ZipExportJob) -> dict:
+    payload: dict = {
+        "job_id": str(job.pk),
+        "status": job.status,
+        "filename": job.zip_filename or None,
+        "size": int(job.zip_size or 0),
+        "expires_at": job.expires_at.isoformat() if job.expires_at else None,
+        "error": job.error_message or None,
+        "download_url": None,
+    }
+    if job.status == ZipExportJob.Status.READY and job.object_key:
+        if job.expires_at and job.expires_at <= timezone.now():
+            payload["status"] = "expired"
+            payload["error"] = "ZIP export has expired. Please start a new download."
+        else:
+            expires_in = int(
+                getattr(settings, "DRIVE_PRESIGNED_SHARE_DOWNLOAD_EXPIRY", 300)
+            )
+            payload["download_url"] = generate_download_url(
+                job.object_key,
+                expires_in=expires_in,
+                download_filename=job.zip_filename or "folder.zip",
+                inline=False,
+            )
+            payload["expires_in"] = expires_in
+    return payload
 
 
 def _build_public_share_payload(
@@ -762,6 +850,7 @@ def _build_public_share_payload(
         files,
         folders_spec=FOLDER_NAME_SPEC,
         files_spec=FILE_CREATED_SPEC,
+        context_key=compute_filter_context_hash({"folder_id": current_folder.pk}),
     )
 
     base["root_folder"] = PublicSharedFolderSerializer(shared_link.shared_folder).data
@@ -784,6 +873,7 @@ def _build_public_share_payload(
 class PublicShareLinkDetailView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicShareReadThrottle]
 
     def get(self, request, raw_token: str):
         shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
@@ -805,6 +895,7 @@ class PublicShareLinkDetailView(APIView):
 class PublicShareLinkVerifyView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicShareVerifyIPThrottle, PublicShareVerifyTokenThrottle]
 
     def post(self, request, raw_token: str):
         shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
@@ -828,6 +919,7 @@ class PublicShareLinkVerifyView(APIView):
 class PublicShareLinkPreviewView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicShareReadThrottle]
 
     def get(self, request, raw_token: str):
         shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
@@ -856,6 +948,7 @@ class PublicShareLinkPreviewView(APIView):
 class PublicShareLinkDownloadView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
+    throttle_classes = [PublicShareDownloadThrottle]
 
     def get(self, request, raw_token: str):
         shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
@@ -880,12 +973,19 @@ class PublicShareLinkDownloadView(APIView):
 
         folder_id = request.query_params.get("folder_id") or None
         try:
-            tmp_file, zip_filename, zip_size = (
-                DrivePublicShareService.build_shared_folder_zip(
+            zip_stream, zip_filename = (
+                DrivePublicShareService.build_shared_folder_zip_stream(
                     shared_link,
                     folder_id=folder_id,
                 )
             )
+        except ZipBusyError:
+            resp = Response(
+                {"detail": "Too many concurrent ZIP downloads. Please retry shortly."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+            resp["Retry-After"] = "5"
+            return resp
         except StorageError:
             return Response(
                 {"detail": "Could not prepare folder ZIP download right now."},
@@ -893,12 +993,68 @@ class PublicShareLinkDownloadView(APIView):
             )
 
         ascii_name, utf8_name = sanitize_disposition_filename(zip_filename)
-        response = FileResponse(tmp_file, content_type="application/zip")
-        response["Content-Length"] = str(zip_size)
+        response = StreamingHttpResponse(zip_stream, content_type="application/zip")
         response["Content-Disposition"] = (
-            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
+            f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
         )
+        response["X-Accel-Buffering"] = "no"
         return response
+
+
+class PublicShareZipExportCreateView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicShareZipThrottle]
+
+    def post(self, request, raw_token: str):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        DrivePublicShareService.require_unlocked(
+            shared_link,
+            _extract_unlock_token(request),
+        )
+        folder_id = (
+            request.query_params.get("folder_id")
+            or (request.data.get("folder_id") if isinstance(request.data, dict) else None)
+            or None
+        )
+        job = DrivePublicShareService.create_zip_export_job(
+            shared_link,
+            folder_id=folder_id,
+        )
+        return Response(
+            _serialize_zip_export_job(job),
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class PublicShareZipExportStatusView(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [PublicShareReadThrottle]
+
+    def get(self, request, raw_token: str, job_id: UUID):
+        shared_link = DrivePublicShareService.get_active_link_by_token(raw_token)
+        DrivePublicShareService.require_unlocked(
+            shared_link,
+            _extract_unlock_token(request),
+        )
+        job = ZipExportJob.objects.filter(
+            pk=job_id,
+            share_link=shared_link,
+        ).first()
+        if not job:
+            return Response(
+                {"detail": "ZIP export job not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            payload = _serialize_zip_export_job(job)
+        except StorageError:
+            return Response(
+                {"detail": "Could not generate download link right now."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(payload)
 
 
 # ------------------------------------------------------------------
@@ -945,19 +1101,23 @@ class ShareUserSearchView(BaseDriveView):
             shared_file_id=file_uuid,
         )
         page_size = parse_page_size(request, default=15, max_size=50)
+        search_ctx = compute_filter_context_hash(
+            {"q": query, "folder_id": folder_uuid, "file_id": file_uuid}
+        )
         page = paginate_queryset_cursor(
             qs,
             spec=USER_SEARCH_SPEC,
             cursor=request.query_params.get("cursor"),
             page_size=page_size,
             cursor_param="cursor",
+            context_key=search_ctx,
         )
         return Response(
             {
                 "users": ShareUserSearchResultSerializer(
                     page.items,
                     many=True,
-                    context={"request": request},
+                    context={"request": request, "search_query": query},
                 ).data,
                 "pagination": page.to_meta(),
             }
@@ -1023,12 +1183,20 @@ class ResourceShareAccessListView(BaseDriveView):
             include_inactive=include_inactive,
         )
         page_size = parse_page_size(request, default=20, max_size=100)
+        access_ctx = compute_filter_context_hash(
+            {
+                "folder_id": folder_uuid,
+                "file_id": file_uuid,
+                "include_inactive": include_inactive,
+            }
+        )
         page = paginate_queryset_cursor(
             qs,
             spec=USER_SHARE_SPEC,
             cursor=request.query_params.get("cursor"),
             page_size=page_size,
             cursor_param="cursor",
+            context_key=access_ctx,
         )
         return Response(
             {
@@ -1051,12 +1219,20 @@ class SharedWithMeListView(BaseDriveView):
             search_query=request.query_params.get("q"),
         )
         page_size = parse_page_size(request, default=20, max_size=100)
+        with_me_ctx = compute_filter_context_hash(
+            {
+                "item_type": request.query_params.get("item_type"),
+                "permission": request.query_params.get("permission"),
+                "q": request.query_params.get("q"),
+            }
+        )
         page = paginate_queryset_cursor(
             qs,
             spec=USER_SHARE_SPEC,
             cursor=request.query_params.get("cursor"),
             page_size=page_size,
             cursor_param="cursor",
+            context_key=with_me_ctx,
         )
         return Response(
             {
@@ -1087,12 +1263,22 @@ class SharedByMeListView(BaseDriveView):
             search_query=request.query_params.get("q"),
         )
         page_size = parse_page_size(request, default=20, max_size=100)
+        by_me_ctx = compute_filter_context_hash(
+            {
+                "include_inactive": include_inactive,
+                "status": request.query_params.get("status"),
+                "item_type": request.query_params.get("item_type"),
+                "permission": request.query_params.get("permission"),
+                "q": request.query_params.get("q"),
+            }
+        )
         page = paginate_queryset_cursor(
             qs,
             spec=USER_SHARE_SPEC,
             cursor=request.query_params.get("cursor"),
             page_size=page_size,
             cursor_param="cursor",
+            context_key=by_me_ctx,
         )
         return Response(
             {
@@ -1307,12 +1493,19 @@ class SharedWithMeDownloadView(BaseDriveView):
 
         folder_id = request.query_params.get("folder_id") or None
         try:
-            tmp_file, zip_filename, zip_size = (
-                DriveUserShareService.build_shared_folder_zip(
+            zip_stream, zip_filename = (
+                DriveUserShareService.build_shared_folder_zip_stream(
                     share,
                     folder_id=folder_id,
                 )
             )
+        except ZipBusyError:
+            resp = Response(
+                {"detail": "Too many concurrent ZIP downloads. Please retry shortly."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+            resp["Retry-After"] = "5"
+            return resp
         except StorageError:
             return Response(
                 {"detail": "Could not prepare folder ZIP download right now."},
@@ -1320,9 +1513,57 @@ class SharedWithMeDownloadView(BaseDriveView):
             )
 
         ascii_name, utf8_name = sanitize_disposition_filename(zip_filename)
-        response = FileResponse(tmp_file, content_type="application/zip")
-        response["Content-Length"] = str(zip_size)
+        response = StreamingHttpResponse(zip_stream, content_type="application/zip")
         response["Content-Disposition"] = (
-            f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
+            f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
         )
+        response["X-Accel-Buffering"] = "no"
         return response
+
+
+class SharedWithMeZipExportCreateView(BaseDriveView):
+    def post(self, request, share_id: UUID):
+        share = DriveUserShareService.get_accessible_share(
+            request.user,
+            share_id=share_id,
+        )
+        folder_id = (
+            request.query_params.get("folder_id")
+            or (request.data.get("folder_id") if isinstance(request.data, dict) else None)
+            or None
+        )
+        job = DriveUserShareService.create_zip_export_job(
+            request.user,
+            share,
+            folder_id=folder_id,
+        )
+        return Response(
+            _serialize_zip_export_job(job),
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class SharedWithMeZipExportStatusView(BaseDriveView):
+    def get(self, request, share_id: UUID, job_id: UUID):
+        share = DriveUserShareService.get_accessible_share(
+            request.user,
+            share_id=share_id,
+        )
+        job = ZipExportJob.objects.filter(
+            pk=job_id,
+            user_share=share,
+            requested_by=request.user,
+        ).first()
+        if not job:
+            return Response(
+                {"detail": "ZIP export job not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            payload = _serialize_zip_export_job(job)
+        except StorageError:
+            return Response(
+                {"detail": "Could not generate download link right now."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        return Response(payload)

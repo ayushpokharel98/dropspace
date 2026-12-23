@@ -81,6 +81,23 @@ export function clearResumeEntry(file: File, folderId: string): void {
   }
 }
 
+export function clearAllResumeEntries(): void {
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(RESUME_STORAGE_PREFIX)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function isCanceledError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   if (axios.isCancel(err)) return true;
@@ -540,7 +557,17 @@ export async function executeResumableUpload(options: {
   const orderedParts = Array.from(completedMap.values()).sort(
     (a, b) => a.PartNumber - b.PartNumber,
   );
-  const completedResult = await completeUpload(fileId, orderedParts);
+  let completedResult: { file: DriveFile; storage: StorageUsage };
+  try {
+    completedResult = await completeUpload(fileId, orderedParts);
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 409) {
+      await sleepWithAbort(1000, signal);
+      completedResult = await completeUpload(fileId, orderedParts);
+    } else {
+      throw err;
+    }
+  }
   clearResumeEntry(file, folderId);
   return completedResult;
 }

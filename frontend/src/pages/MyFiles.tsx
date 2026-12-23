@@ -61,35 +61,48 @@ const MyFiles = () => {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      if (searchQuery) {
-        const res = await searchDrive(searchQuery);
-        setFolders(res.folders);
-        setFiles(res.files);
-        setFoldersCursor(null);
-        setFoldersHasMore(false);
-        setFilesCursor(null);
-        setFilesHasMore(false);
-      } else {
-        const res = await getFolderContents(folderId);
-        setCurrentFolder(res.folder);
-        setBreadcrumbs(res.breadcrumbs);
-        setFolders(res.folders);
-        setFiles(res.files);
-        setFoldersCursor(res.pagination.folders.next_cursor);
-        setFoldersHasMore(res.pagination.folders.has_more);
-        setFilesCursor(res.pagination.files.next_cursor);
-        setFilesHasMore(res.pagination.files.has_more);
-        setStorage(res.storage);
-      }
-    } catch {
-      showError("Failed to load folder contents.");
-    } finally {
-      setLoading(false);
-    }
-  }, [folderId, searchQuery, setStorage, showError]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const loadData = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const req = searchQuery
+      ? searchDrive(searchQuery).then((res) => {
+          if (!active) return;
+          setFolders(res.folders);
+          setFiles(res.files);
+          setFoldersCursor(null);
+          setFoldersHasMore(false);
+          setFilesCursor(null);
+          setFilesHasMore(false);
+        })
+      : getFolderContents(folderId).then((res) => {
+          if (!active) return;
+          setCurrentFolder(res.folder);
+          setBreadcrumbs(res.breadcrumbs);
+          setFolders(res.folders);
+          setFiles(res.files);
+          setFoldersCursor(res.pagination.folders.next_cursor);
+          setFoldersHasMore(res.pagination.folders.has_more);
+          setFilesCursor(res.pagination.files.next_cursor);
+          setFilesHasMore(res.pagination.files.has_more);
+          setStorage(res.storage);
+        });
+
+    req
+      .catch(() => {
+        if (active) showError("Failed to load folder contents.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [folderId, searchQuery, setStorage, showError, driveVersion, refreshTick]);
 
   const handleLoadMoreFolders = useCallback(async () => {
     if (searchQuery || !foldersCursor || loadingMoreFolders) return;
@@ -127,11 +140,7 @@ const MyFiles = () => {
     }
   }, [folderId, searchQuery, filesCursor, loadingMoreFiles, showError]);
 
-  useEffect(() => {
-    void loadData();
-  }, [loadData, driveVersion]);
-
-  const actions = useDriveItemActions(() => void loadData());
+  const actions = useDriveItemActions(() => loadData());
 
   const activeFolderId = currentFolder?.id || folderId;
   const activeFolderName = currentFolder?.is_root

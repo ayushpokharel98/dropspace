@@ -32,7 +32,9 @@ const Home = () => {
   const [showNewFolder, setShowNewFolder] = useState(false);
 
   const previewsRef = useRef(previews);
-  previewsRef.current = previews;
+  useEffect(() => {
+    previewsRef.current = previews;
+  }, [previews]);
 
   useEffect(() => {
     return () => {
@@ -42,23 +44,30 @@ const Home = () => {
     };
   }, []);
 
-  const loadRootOverview = useCallback(async () => {
-    setLoadingDrive(true);
-    try {
-      const res = await getFolderContents("root", { page_size: 8 });
-      setRootFolders(res.folders);
-      setRootFiles(res.files);
-      setStorage(res.storage);
-    } catch {
-      // Handled gracefully
-    } finally {
-      setLoadingDrive(false);
-    }
-  }, [setStorage]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const loadRootOverview = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
 
   useEffect(() => {
-    void loadRootOverview();
-  }, [loadRootOverview, driveVersion]);
+    let active = true;
+    getFolderContents("root", { page_size: 8 })
+      .then((res) => {
+        if (!active) return;
+        setRootFolders(res.folders);
+        setRootFiles(res.files);
+        setStorage(res.storage);
+      })
+      .catch(() => {
+        // Handled gracefully
+      })
+      .finally(() => {
+        if (active) setLoadingDrive(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [setStorage, driveVersion, refreshTick]);
 
   const actions = useDriveItemActions(() => void loadRootOverview());
 

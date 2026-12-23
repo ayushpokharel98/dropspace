@@ -21,6 +21,8 @@ import {
   getSharedWithMeDownloadUrl,
   getSharedWithMeItemDetail,
   getSharedWithMePreviewUrl,
+  getSharedWithMeZipExportStatus,
+  startSharedWithMeZipExport,
 } from "../../services/DriveService";
 import { getFileTypeVisual } from "../../services/fileTypeVisual";
 import {
@@ -234,17 +236,54 @@ const SharedWithMeDetail = () => {
   const handleDownloadFolderZip = async (folder: PublicSharedFolder) => {
     if (!shareId || !allowDownload) return;
     setDownloadingZipId(folder.id);
+    const isRoot = data?.root_folder?.id === folder.id;
+    const safeName = sanitizeZipFilename(folder.name);
     try {
-      const isRoot = data?.root_folder?.id === folder.id;
       const blob = await downloadSharedWithMeFolderZip(shareId, {
         folderId: isRoot ? undefined : folder.id,
       });
       const blobUrl = URL.createObjectURL(blob);
-      const safeName = sanitizeZipFilename(folder.name);
       triggerDownload(blobUrl, `${safeName}.zip`);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
       success(`Downloaded "${safeName}.zip"`);
     } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 413) {
+        try {
+          const created = await startSharedWithMeZipExport(shareId, {
+            folderId: isRoot ? undefined : folder.id,
+          });
+          success("Preparing large folder ZIP in background…");
+          for (let attempt = 0; attempt < 150; attempt += 1) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const statusRes = await getSharedWithMeZipExportStatus(
+              shareId,
+              created.job_id,
+            );
+            if (statusRes.status === "ready" && statusRes.download_url) {
+              triggerDownload(
+                statusRes.download_url,
+                statusRes.filename || `${safeName}.zip`,
+              );
+              success(`Ready! Downloading "${statusRes.filename || `${safeName}.zip`}"`);
+              return;
+            }
+            if (statusRes.status === "failed" || statusRes.status === "expired") {
+              showError(statusRes.error || "ZIP export failed.");
+              return;
+            }
+          }
+          showError("ZIP export timed out. Please try again.");
+          return;
+        } catch (asyncErr) {
+          showError(
+            await readErrorDetail(
+              asyncErr,
+              "Could not start background ZIP export.",
+            ),
+          );
+          return;
+        }
+      }
       showError(
         await readErrorDetail(err, "Could not prepare folder ZIP download."),
       );

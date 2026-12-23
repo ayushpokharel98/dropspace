@@ -5,6 +5,7 @@ import {
   type ChangeEvent,
   type FormEvent,
 } from "react";
+import axios from "axios";
 import {
   CalendarDays,
   CheckCircle2,
@@ -15,6 +16,7 @@ import {
   Loader2,
   Mail,
   Save,
+  Send,
   ShieldCheck,
   UserRound,
   XCircle,
@@ -23,9 +25,10 @@ import { Link, useLocation, useNavigate } from "react-router";
 import Navbar from "../components/Navbar";
 import { useAuth } from "../contexts/AuthContext";
 import {
+  requestEmailChange,
+  sendVerificationMail as APISendVerification,
   updateCurrentUser,
   uploadProfilePicture,
-  sendVerificationMail as APISendVerification,
 } from "../../services/AuthService";
 import type { UserDetail } from "../../types/Auth";
 import { useToast } from "../contexts/ToastContext";
@@ -34,23 +37,20 @@ import type { LocationStateType } from "../../types/Normal";
 
 type ProfileForm = Pick<
   UserDetail,
-  "username" | "email" | "first_name" | "last_name" | "gender" | "dob"
+  "username" | "first_name" | "last_name" | "gender" | "dob"
 >;
+
 const dateLabel = (date?: string | null) =>
   date ? new Date(date).toLocaleDateString() : "—";
 
 export default function Profile() {
   const { user, updateUser } = useAuth();
-  const { success, error: showError } = useToast();
+  const { success, error: showError, show } = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
-  const [form, setForm] = useState<ProfileForm>({
-    username: "",
-    email: "",
-    first_name: "",
-    last_name: "",
-    gender: "",
-    dob: null,
-  });
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const [formOverrides, setFormOverrides] = useState<Partial<ProfileForm>>({});
   const [busy, setBusy] = useState(false);
   const [isVerificationSubmitting, setIsVerificationSubmitting] =
     useState(false);
@@ -58,22 +58,22 @@ export default function Profile() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
-  const [imageVersion, setImageVersion] = useState(Date.now());
-  const location = useLocation();
-  const {show} = useToast();
-  const navigate = useNavigate();
+  const [imageVersion, setImageVersion] = useState(0);
 
-  useEffect(() => {
-    if (user)
-      setForm({
-        username: user.username,
-        email: user.email,
-        first_name: user.first_name,
-        last_name: user.last_name,
-        gender: user.gender || "",
-        dob: user.dob,
-      });
-  }, [user]);
+  // Separate email-change workflow state
+  const [newEmail, setNewEmail] = useState("");
+  const [emailChangeBusy, setEmailChangeBusy] = useState(false);
+  const [emailChangeMsg, setEmailChangeMsg] = useState("");
+  const [emailChangeError, setEmailChangeError] = useState(false);
+
+  const form: ProfileForm = {
+    username: formOverrides.username ?? user?.username ?? "",
+    first_name: formOverrides.first_name ?? user?.first_name ?? "",
+    last_name: formOverrides.last_name ?? user?.last_name ?? "",
+    gender: formOverrides.gender ?? user?.gender ?? "",
+    dob: formOverrides.dob !== undefined ? formOverrides.dob : (user?.dob ?? null),
+  };
+
   useEffect(
     () => () => {
       if (preview) URL.revokeObjectURL(preview);
@@ -83,19 +83,16 @@ export default function Profile() {
 
   useEffect(() => {
     const state = location.state as LocationStateType | null;
-
     if (!state) return;
 
     const toastEntry = Object.entries(state).find(
       ([key, value]) =>
         ["success", "error"].includes(key) && typeof value === "string",
     );
-
     if (!toastEntry) return;
 
-    const [type, message] = toastEntry;
-
-    show(type as ToastType, message);
+    const [type, msg] = toastEntry;
+    show(type as ToastType, msg);
 
     navigate(location.pathname + location.search, {
       replace: true,
@@ -104,7 +101,7 @@ export default function Profile() {
   }, [location.state, location.pathname, location.search, navigate, show]);
 
   function field<K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) {
-    setForm((current) => ({ ...current, [key]: value }));
+    setFormOverrides((current) => ({ ...current, [key]: value }));
     setMessage("");
   }
 
@@ -117,26 +114,72 @@ export default function Profile() {
     setBusy(true);
     setMessage("");
     try {
-      updateUser(await updateCurrentUser({ ...form, dob: form.dob || null }));
+      const updated = await updateCurrentUser({
+        ...form,
+        dob: form.dob || null,
+      });
+      updateUser(updated);
+      setFormOverrides({});
       setError(false);
       setMessage("Your profile has been saved.");
     } catch (e: unknown) {
-      const data = (
-        e as {
-          response?: {
-            data?: { detail?: string; username?: string[]; email?: string[] };
-          };
-        }
-      ).response?.data;
+      const data = axios.isAxiosError(e)
+        ? (e.response?.data as {
+            detail?: string;
+            username?: string[];
+            first_name?: string[];
+            last_name?: string[];
+          } | undefined)
+        : undefined;
       setError(true);
       setMessage(
         data?.detail ||
           data?.username?.[0] ||
-          data?.email?.[0] ||
+          data?.first_name?.[0] ||
+          data?.last_name?.[0] ||
           "Unable to save profile. Please try again.",
       );
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleEmailChangeSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const trimmed = newEmail.trim().toLowerCase();
+    if (!trimmed) {
+      setEmailChangeError(true);
+      setEmailChangeMsg("Enter a new email address.");
+      return;
+    }
+    setEmailChangeBusy(true);
+    setEmailChangeMsg("");
+    try {
+      const res = await requestEmailChange(trimmed);
+      setEmailChangeError(false);
+      setEmailChangeMsg(
+        res.detail || "A confirmation link has been sent to your new email address.",
+      );
+      setNewEmail("");
+    } catch (err: unknown) {
+      setEmailChangeError(true);
+      if (axios.isAxiosError(err)) {
+        const data = err.response?.data as
+          | { detail?: string; email?: string[]; allowed_at?: string }
+          | undefined;
+        let msg =
+          data?.detail ||
+          data?.email?.[0] ||
+          "Could not request email change. Please try again.";
+        if (data?.allowed_at) {
+          msg = `${msg} Available on ${dateLabel(data.allowed_at)}.`;
+        }
+        setEmailChangeMsg(msg);
+      } else {
+        setEmailChangeMsg("Could not request email change. Please try again.");
+      }
+    } finally {
+      setEmailChangeBusy(false);
     }
   }
 
@@ -160,11 +203,9 @@ export default function Profile() {
     setPreview(local);
     try {
       const updatedUser = await uploadProfilePicture(file);
-
       updateUser(updatedUser);
-      setImageVersion(Date.now());
+      setImageVersion((v) => v + 1);
       setPreview(null);
-
       setError(false);
       setMessage("Profile picture updated.");
     } catch {
@@ -288,15 +329,18 @@ export default function Profile() {
                 </span>
               </div>
               {!user?.is_verified && (
-                <div
-                  className="text-emerald-500 underline font-semibold text-xs text-right w-full hover:cursor-pointer flex justify-end items-center"
+                <button
+                  type="button"
                   onClick={sendVerificationMail}
+                  disabled={isVerificationSubmitting}
+                  className="mt-1 flex w-full items-center justify-end text-right text-xs font-semibold text-emerald-500 underline hover:cursor-pointer"
                 >
-                  {!isVerificationSubmitting && <p>Verify your email</p>}
-                  {isVerificationSubmitting && (
-                    <Loader className="animate-spin" />
+                  {isVerificationSubmitting ? (
+                    <Loader className="size-4 animate-spin" />
+                  ) : (
+                    "Verify your email"
                   )}
-                </div>
+                </button>
               )}
               <div className="mt-3 flex justify-between gap-3 text-sm">
                 <span className="text-ink-muted">Member since</span>
@@ -304,150 +348,223 @@ export default function Profile() {
               </div>
             </section>
           </aside>
-          <section className="min-w-0 rounded-2xl border border-line bg-raised">
-            <header className="border-b border-line px-5 py-5 sm:px-7">
-              <h2 className="text-lg font-semibold">Personal information</h2>
-              <p className="mt-1 text-sm text-ink-muted">
-                Edit the details associated with your account.
-              </p>
-            </header>
-            <form onSubmit={save} className="space-y-6 p-5 sm:p-7">
-              {message && (
-                <div
-                  role={error ? "alert" : "status"}
-                  className={
-                    error
-                      ? "rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-500"
-                      : "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-600"
-                  }
-                >
-                  {error ? (
-                    <XCircle className="mr-2 inline size-4" />
-                  ) : (
-                    <CheckCircle2 className="mr-2 inline size-4" />
-                  )}
-                  {message}
-                </div>
-              )}
-              <div className="grid gap-5 sm:grid-cols-2">
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">
-                    First name
-                  </span>
-                  <span className="relative block">
-                    <UserRound className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
-                    <input
-                      required
-                      maxLength={25}
-                      value={form.first_name}
-                      onChange={(e) => field("first_name", e.target.value)}
-                      autoComplete="given-name"
-                      className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                    />
-                  </span>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">
-                    Last name
-                  </span>
-                  <span className="relative block">
-                    <UserRound className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
-                    <input
-                      required
-                      maxLength={25}
-                      value={form.last_name}
-                      onChange={(e) => field("last_name", e.target.value)}
-                      autoComplete="family-name"
-                      className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                    />
-                  </span>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">
-                    Username
-                  </span>
-                  <span className="relative block">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-muted">
-                      @
-                    </span>
-                    <input
-                      required
-                      minLength={2}
-                      maxLength={20}
-                      value={form.username}
-                      onChange={(e) => field("username", e.target.value)}
-                      autoComplete="username"
-                      className="w-full rounded-xl border border-line bg-surface py-3 pl-9 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                    />
-                  </span>
-                  <span className="mt-1 block text-xs text-ink-muted">
-                    2–20 characters
-                  </span>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">
-                    Email address
-                  </span>
-                  <span className="relative block">
-                    <Mail className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
-                    <input
-                      required
-                      type="email"
-                      value={form.email}
-                      onChange={(e) => field("email", e.target.value)}
-                      autoComplete="email"
-                      className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                    />
-                  </span>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">Gender</span>
-                  <select
-                    value={form.gender}
-                    onChange={(e) => field("gender", e.target.value)}
-                    className="w-full rounded-xl border border-line bg-surface px-3.5 py-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                  >
-                    <option value="">Prefer not to say</option>
-                    <option value="male">Male</option>
-                    <option value="female">Female</option>
-                    <option value="not specified">Not specified</option>
-                  </select>
-                </label>
-                <label className="block">
-                  <span className="mb-2 block text-sm font-medium">
-                    Date of birth
-                  </span>
-                  <span className="relative block">
-                    <CalendarDays className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
-                    <input
-                      type="date"
-                      max={new Date().toISOString().slice(0, 10)}
-                      value={form.dob || ""}
-                      onChange={(e) => field("dob", e.target.value)}
-                      className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
-                    />
-                  </span>
-                </label>
-              </div>
-              <div className="flex flex-col-reverse gap-3 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
-                <p className="text-xs text-ink-muted">
-                  Changes are saved to your DropSpace account.
+
+          <div className="min-w-0 space-y-6">
+            <section className="min-w-0 rounded-2xl border border-line bg-raised">
+              <header className="border-b border-line px-5 py-5 sm:px-7">
+                <h2 className="text-lg font-semibold">Personal information</h2>
+                <p className="mt-1 text-sm text-ink-muted">
+                  Edit the details associated with your account.
                 </p>
-                <button
-                  type="submit"
-                  disabled={busy || uploading}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-brand-blue/20 hover:brightness-110 disabled:opacity-60"
-                >
-                  {busy ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <Save className="size-4" />
-                  )}
-                  {busy ? "Saving…" : "Save changes"}
-                </button>
-              </div>
-            </form>
-          </section>
+              </header>
+              <form onSubmit={save} className="space-y-6 p-5 sm:p-7">
+                {message && (
+                  <div
+                    role={error ? "alert" : "status"}
+                    className={
+                      error
+                        ? "rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-500"
+                        : "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-600"
+                    }
+                  >
+                    {error ? (
+                      <XCircle className="mr-2 inline size-4" />
+                    ) : (
+                      <CheckCircle2 className="mr-2 inline size-4" />
+                    )}
+                    {message}
+                  </div>
+                )}
+                <div className="grid gap-5 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      First name
+                    </span>
+                    <span className="relative block">
+                      <UserRound className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        required
+                        maxLength={25}
+                        value={form.first_name}
+                        onChange={(e) => field("first_name", e.target.value)}
+                        autoComplete="given-name"
+                        className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                      />
+                    </span>
+                  </label>
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      Last name
+                    </span>
+                    <span className="relative block">
+                      <UserRound className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        required
+                        maxLength={25}
+                        value={form.last_name}
+                        onChange={(e) => field("last_name", e.target.value)}
+                        autoComplete="family-name"
+                        className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                      />
+                    </span>
+                  </label>
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      Username
+                    </span>
+                    <span className="relative block">
+                      <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-muted">
+                        @
+                      </span>
+                      <input
+                        required
+                        minLength={2}
+                        maxLength={20}
+                        value={form.username}
+                        onChange={(e) => field("username", e.target.value)}
+                        autoComplete="username"
+                        className="w-full rounded-xl border border-line bg-surface py-3 pl-9 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                      />
+                    </span>
+                    <span className="mt-1 block text-xs text-ink-muted">
+                      2–20 characters
+                    </span>
+                  </label>
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      Current email address
+                    </span>
+                    <span className="relative block">
+                      <Mail className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        readOnly
+                        disabled
+                        type="email"
+                        value={user?.email ?? ""}
+                        autoComplete="email"
+                        className="w-full cursor-not-allowed rounded-xl border border-line bg-surface/60 py-3 pl-10 pr-3 text-sm text-ink-muted outline-none"
+                      />
+                    </span>
+                    <span className="mt-1 block text-xs text-ink-muted">
+                      Use the form below to change your email address.
+                    </span>
+                  </label>
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      Gender
+                    </span>
+                    <select
+                      value={form.gender}
+                      onChange={(e) => field("gender", e.target.value)}
+                      className="w-full rounded-xl border border-line bg-surface px-3.5 py-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                    >
+                      <option value="">Prefer not to say</option>
+                      <option value="male">Male</option>
+                      <option value="female">Female</option>
+                      <option value="not specified">Not specified</option>
+                    </select>
+                  </label>
+                  <label className="block">
+                    <span className="mb-2 block text-sm font-medium">
+                      Date of birth
+                    </span>
+                    <span className="relative block">
+                      <CalendarDays className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        type="date"
+                        max={new Date().toISOString().slice(0, 10)}
+                        value={form.dob || ""}
+                        onChange={(e) => field("dob", e.target.value)}
+                        className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                      />
+                    </span>
+                  </label>
+                </div>
+                <div className="flex flex-col-reverse gap-3 border-t border-line pt-5 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-xs text-ink-muted">
+                    Changes are saved to your DropSpace account.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={busy || uploading}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-linear-to-r from-brand-blue to-brand-violet px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-brand-blue/20 hover:brightness-110 disabled:opacity-60"
+                  >
+                    {busy ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Save className="size-4" />
+                    )}
+                    {busy ? "Saving…" : "Save changes"}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            {/* Change email address card */}
+            <section className="min-w-0 rounded-2xl border border-line bg-raised">
+              <header className="border-b border-line px-5 py-5 sm:px-7">
+                <h2 className="text-lg font-semibold">Change email address</h2>
+                <p className="mt-1 text-sm text-ink-muted">
+                  We will send a confirmation link to your new email before updating your account.
+                </p>
+              </header>
+              <form
+                onSubmit={handleEmailChangeSubmit}
+                className="space-y-4 p-5 sm:p-7"
+              >
+                {emailChangeMsg && (
+                  <div
+                    role={emailChangeError ? "alert" : "status"}
+                    className={
+                      emailChangeError
+                        ? "rounded-xl border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-500"
+                        : "rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-sm text-emerald-600"
+                    }
+                  >
+                    {emailChangeError ? (
+                      <XCircle className="mr-2 inline size-4" />
+                    ) : (
+                      <CheckCircle2 className="mr-2 inline size-4" />
+                    )}
+                    {emailChangeMsg}
+                  </div>
+                )}
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                  <label className="block flex-1">
+                    <span className="mb-2 block text-sm font-medium">
+                      New email address
+                    </span>
+                    <span className="relative block">
+                      <Mail className="absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        required
+                        type="email"
+                        value={newEmail}
+                        onChange={(e) => {
+                          setNewEmail(e.target.value);
+                          setEmailChangeMsg("");
+                        }}
+                        placeholder="new-address@example.com"
+                        className="w-full rounded-xl border border-line bg-surface py-3 pl-10 pr-3 text-sm outline-none focus:border-accent focus:ring-4 focus:ring-accent/15"
+                      />
+                    </span>
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={emailChangeBusy}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-line bg-surface px-5 py-3 text-sm font-semibold text-ink transition hover:border-accent/40 hover:text-accent disabled:opacity-60"
+                  >
+                    {emailChangeBusy ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Send className="size-4" />
+                    )}
+                    {emailChangeBusy ? "Sending…" : "Send confirmation"}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
         </div>
       </main>
     </div>

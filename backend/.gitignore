@@ -28,6 +28,10 @@ staticfiles/
 *.mo
 *.bak
 
+# Celery runtime files
+celerybeat-schedule*
+*.pid
+
 # Unit test / coverage reports
 htmlcov/
 .tox/

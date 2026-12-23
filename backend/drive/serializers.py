@@ -103,7 +103,7 @@ class PartUrlsRequestSerializer(serializers.Serializer):
 
 class CompletedPartItemSerializer(serializers.Serializer):
     PartNumber = serializers.IntegerField(min_value=1, max_value=10000)
-    ETag = serializers.CharField(required=False, allow_blank=True, default="")
+    ETag = serializers.CharField(required=False, allow_blank=True, default="", max_length=128)
 
 
 class CompleteUploadSerializer(serializers.Serializer):
@@ -377,6 +377,7 @@ class ShareUserSummarySerializer(serializers.ModelSerializer):
 
 
 class ShareUserSearchResultSerializer(ShareUserSummarySerializer):
+    email = serializers.SerializerMethodField()
     has_active_share = serializers.BooleanField(read_only=True, default=False)
 
     class Meta(ShareUserSummarySerializer.Meta):
@@ -391,6 +392,25 @@ class ShareUserSearchResultSerializer(ShareUserSummarySerializer):
             "has_active_share",
         ]
         read_only_fields = fields
+
+    def get_email(self, obj) -> str:
+        raw_email = (obj.email or "").strip()
+        if not raw_email or "@" not in raw_email:
+            return ""
+        search_query = (self.context.get("search_query") or "").strip().lower()
+        if (
+            getattr(obj, "has_active_share", False)
+            or (search_query and search_query == raw_email.lower())
+        ):
+            return raw_email
+        local, domain = raw_email.split("@", 1)
+        if len(local) <= 1:
+            masked_local = "*"
+        elif len(local) == 2:
+            masked_local = f"{local[0]}*"
+        else:
+            masked_local = f"{local[:2]}***"
+        return f"{masked_local}@{domain}"
 
 
 class OwnerUserShareSerializer(serializers.ModelSerializer):

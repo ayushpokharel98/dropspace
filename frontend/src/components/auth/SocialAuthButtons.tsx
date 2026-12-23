@@ -22,10 +22,22 @@ interface SocialAuthButtonsProps {
 
 export const SocialAuthButtons = ({ onGoogle, onGithub }: SocialAuthButtonsProps) => (
   <div className="grid grid-cols-2 gap-3">
-    <Button type="button" variant="outline" onClick={onGoogle}>
+    <Button
+      type="button"
+      variant="outline"
+      onClick={onGoogle}
+      disabled={!onGoogle}
+      title={!onGoogle ? "Google sign-in coming soon" : undefined}
+    >
       <GoogleIcon /> Google
     </Button>
-    <Button type="button" variant="outline" onClick={onGithub}>
+    <Button
+      type="button"
+      variant="outline"
+      onClick={onGithub}
+      disabled={!onGithub}
+      title={!onGithub ? "GitHub sign-in coming soon" : undefined}
+    >
       <GithubIcon /> GitHub
     </Button>
   </div>

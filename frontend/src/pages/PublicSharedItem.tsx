@@ -29,6 +29,8 @@ import {
   getPublicShareFileDownloadUrl,
   getPublicShareItem,
   getPublicSharePreviewUrl,
+  getPublicShareZipExportStatus,
+  startPublicShareZipExport,
   verifyPublicSharePassword,
 } from "../../services/DriveService";
 import { getFileTypeVisual } from "../../services/fileTypeVisual";
@@ -404,18 +406,57 @@ const PublicSharedItemContent = ({ token }: { token: string }) => {
   const handleDownloadFolderZip = async (folder: PublicSharedFolder) => {
     if (!token || !shareData?.link.allow_download) return;
     setDownloadingZipId(folder.id);
+    const isRootFolder = shareData.root_folder?.id === folder.id;
+    const safeName = sanitizeDownloadName(folder.name);
     try {
-      const isRootFolder = shareData.root_folder?.id === folder.id;
       const blob = await downloadPublicShareFolderZip(token, {
         folderId: isRootFolder ? undefined : folder.id,
         unlockToken,
       });
       const blobUrl = URL.createObjectURL(blob);
-      const safeName = sanitizeDownloadName(folder.name);
       triggerBrowserDownload(blobUrl, `${safeName}.zip`);
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
       success(`Downloaded "${safeName}.zip"`);
     } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 413) {
+        // Large folder: switch to async background ZIP export + presigned RustFS URL
+        try {
+          const created = await startPublicShareZipExport(token, {
+            folderId: isRootFolder ? undefined : folder.id,
+            unlockToken,
+          });
+          success("Preparing large folder ZIP in background…");
+          for (let attempt = 0; attempt < 150; attempt += 1) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const statusRes = await getPublicShareZipExportStatus(
+              token,
+              created.job_id,
+              { unlockToken },
+            );
+            if (statusRes.status === "ready" && statusRes.download_url) {
+              triggerBrowserDownload(
+                statusRes.download_url,
+                statusRes.filename || `${safeName}.zip`,
+              );
+              success(`Ready! Downloading "${statusRes.filename || `${safeName}.zip`}"`);
+              return;
+            }
+            if (statusRes.status === "failed" || statusRes.status === "expired") {
+              showError(statusRes.error || "ZIP export failed.");
+              return;
+            }
+          }
+          showError("ZIP export timed out. Please try again.");
+          return;
+        } catch (asyncErr) {
+          const info = await extractErrorDetail(
+            asyncErr,
+            "Could not start background ZIP export.",
+          );
+          showError(info.detail);
+          return;
+        }
+      }
       const info = await extractErrorDetail(
         err,
         "Could not prepare folder ZIP download.",

@@ -1,5 +1,12 @@
 from django.contrib import admin
-from drive.models import FileObject, Folder, ShareLink, UserShare
+from drive.models import (
+    FileObject,
+    Folder,
+    PendingStorageCleanup,
+    ShareLink,
+    UserShare,
+    ZipExportJob,
+)
 
 
 @admin.register(Folder)
@@ -72,3 +79,17 @@ class UserShareAdmin(admin.ModelAdmin):
         "shared_file__original_name",
     )
     raw_id_fields = ("owner", "recipient", "shared_folder", "shared_file")
+
+
+@admin.register(PendingStorageCleanup)
+class PendingStorageCleanupAdmin(admin.ModelAdmin):
+    list_display = ("action", "object_key", "status", "attempts", "next_retry_at", "updated_at")
+    list_filter = ("action", "status")
+    search_fields = ("object_key", "upload_id")
+
+
+@admin.register(ZipExportJob)
+class ZipExportJobAdmin(admin.ModelAdmin):
+    list_display = ("id", "status", "folder", "zip_filename", "zip_size", "expires_at", "created_at")
+    list_filter = ("status",)
+    raw_id_fields = ("folder", "requested_by", "share_link", "user_share")

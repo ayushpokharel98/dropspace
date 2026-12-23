@@ -4,15 +4,13 @@ from django.template.loader import render_to_string
 
 
 class EmailService:
-
     @staticmethod
     def send_verification_email(
         user,
         raw_token: str,
         target_email: str,
     ):
-        action_url = f"{settings.FRONTEND_URL}/verify-email#token={raw_token}"
-
+        action_url = f"{settings.FRONTEND_URL.rstrip('/')}/verify-email#token={raw_token}"
         context = {"user": user, "action_url": action_url}
 
         EmailService._send_action_email(
@@ -24,10 +22,8 @@ class EmailService:
 
     @staticmethod
     def send_password_reset_email(user, raw_token: str, target_email: str):
-        print("Function called")
-        reset_url = f"{settings.FRONTEND_URL}/reset-password#token={raw_token}"
+        reset_url = f"{settings.FRONTEND_URL.rstrip('/')}/reset-password#token={raw_token}"
         context = {"user": user, "action_url": reset_url}
-        print(context)
 
         EmailService._send_action_email(
             subject="Reset your DropSpace password",
@@ -37,16 +33,12 @@ class EmailService:
         )
 
     @staticmethod
-    def send_email_change_email(user, raw_token, target_email):
+    def send_email_change_email(user, raw_token: str, target_email: str):
         verification_url = (
             f"{settings.FRONTEND_URL.rstrip('/')}"
             f"/confirm-email-change#token={raw_token}"
         )
-
-        context = {
-            "user": user,
-            "action_url": verification_url,
-        }
+        context = {"user": user, "action_url": verification_url}
 
         EmailService._send_action_email(
             subject="Confirm your new DropSpace email",
@@ -58,7 +50,6 @@ class EmailService:
     @staticmethod
     def _send_action_email(subject, template_prefix, context, target_email):
         text_content = render_to_string(f"{template_prefix}.txt", context)
-
         html_content = render_to_string(f"{template_prefix}.html", context)
 
         email = EmailMultiAlternatives(
@@ -67,6 +58,5 @@ class EmailService:
             from_email=settings.DEFAULT_FROM_EMAIL,
             to=[target_email],
         )
-
         email.attach_alternative(html_content, "text/html")
         email.send(fail_silently=False)

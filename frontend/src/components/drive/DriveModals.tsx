@@ -104,14 +104,14 @@ export const CreateFolderModal = ({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    const timer = setTimeout(() => {
       setName("Untitled folder");
       setError("");
-      setTimeout(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }, 20);
-    }
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 0);
+    return () => clearTimeout(timer);
   }, [open]);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -206,21 +206,21 @@ export const RenameModal = ({
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    const timer = setTimeout(() => {
       setName(initialName);
       setError("");
-      setTimeout(() => {
-        if (!inputRef.current) return;
-        inputRef.current.focus();
-        const dotIdx =
-          itemType === "file" ? initialName.lastIndexOf(".") : -1;
-        if (dotIdx > 0) {
-          inputRef.current.setSelectionRange(0, dotIdx);
-        } else {
-          inputRef.current.select();
-        }
-      }, 20);
-    }
+      if (!inputRef.current) return;
+      inputRef.current.focus();
+      const dotIdx =
+        itemType === "file" ? initialName.lastIndexOf(".") : -1;
+      if (dotIdx > 0) {
+        inputRef.current.setSelectionRange(0, dotIdx);
+      } else {
+        inputRef.current.select();
+      }
+    }, 0);
+    return () => clearTimeout(timer);
   }, [open, initialName, itemType]);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -365,27 +365,40 @@ export const MoveItemModal = ({
 
   const nodes = buildFlattenedTree(rawFolders);
 
+  const [loadedKey, setLoadedKey] = useState("");
+  const reqKey = open ? `${itemType}:${itemId}:${currentParentId ?? ""}` : "";
+
   useEffect(() => {
     if (!open) return;
-    setLoading(true);
-    setError("");
-    setRawFolders([]);
-    setNextCursor(null);
-    setHasMore(false);
+    let active = true;
     getFolderTree({
       excludeFolderId: itemType === "folder" ? itemId : undefined,
       pageSize: 50,
     })
       .then((res) => {
+        if (!active) return;
         setRawFolders(res.folders);
         setNextCursor(res.pagination.next_cursor);
         setHasMore(res.pagination.has_more);
         const flat = buildFlattenedTree(res.folders);
         setSelectedId(currentParentId || flat[0]?.id || "");
+        setError("");
       })
-      .catch(() => setError("Failed to load folders."))
-      .finally(() => setLoading(false));
-  }, [open, itemType, itemId, currentParentId]);
+      .catch(() => {
+        if (active) setError("Failed to load folders.");
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+          setLoadedKey(reqKey);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, itemType, itemId, currentParentId, reqKey]);
+
+  const isLoadingTree = loading || (open && loadedKey !== reqKey);
 
   const handleLoadMoreFolders = async () => {
     if (!nextCursor || loadingMore) return;
@@ -443,7 +456,7 @@ export const MoveItemModal = ({
         <p className="text-xs text-ink-muted">Choose a destination folder:</p>
 
         <div className="max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1.5">
-          {loading ? (
+          {isLoadingTree ? (
             <div className="flex items-center justify-center py-10 text-ink-muted">
               <Loader2 className="size-5 animate-spin" />
             </div>
@@ -487,7 +500,7 @@ export const MoveItemModal = ({
               );
             })
           )}
-          {!loading && hasMore && (
+          {!isLoadingTree && hasMore && (
             <div className="p-1.5 pt-2">
               <button
                 type="button"
@@ -676,7 +689,7 @@ export const FilePreviewModal = ({
               fallback={
                 <div className="flex h-[68vh] w-full flex-col items-center justify-center gap-2 text-ink-muted">
                   <Loader2 className="size-6 animate-spin text-accent" />
-                  <span className="text-xs">Loading document viewerâ€¦</span>
+                  <span className="text-xs">Loading document viewer…</span>
                 </div>
               }
             >
@@ -717,7 +730,7 @@ export const FilePreviewModal = ({
           ) : (
             <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-muted">
               <Eye className="size-3.5" />
-              View only â€” downloads disabled
+              View only — downloads disabled
             </span>
           )}
         </div>

@@ -40,6 +40,7 @@ services:
   backend:
     build: 
       context: ./backend
+      target: dev
 
     container_name: dropspace_backend
     restart: unless-stopped
@@ -60,6 +61,7 @@ services:
       POSTGRES_PORT: 5432
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:-}
       AWS_STORAGE_BUCKET_NAME: ${AWS_STORAGE_BUCKET_NAME}
       AWS_S3_ENDPOINT_URL: ${AWS_S3_ENDPOINT_URL}
       AWS_S3_REGION_NAME: ${AWS_S3_REGION_NAME}
@@ -74,10 +76,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   frontend:
     build: 
       context: ./frontend
+      target: dev
     
     container_name: dropspace_frontend
     restart: unless-stopped
@@ -99,6 +104,7 @@ services:
   celery:
     build:
       context: ./backend
+      target: dev
     container_name: dropspace_celery
     restart: unless-stopped
     command: celery -A api worker --loglevel=info
@@ -112,6 +118,7 @@ services:
       POSTGRES_PORT: 5432
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:-}
       AWS_STORAGE_BUCKET_NAME: ${AWS_STORAGE_BUCKET_NAME}
       AWS_S3_ENDPOINT_URL: ${AWS_S3_ENDPOINT_URL}
       AWS_S3_REGION_NAME: ${AWS_S3_REGION_NAME}
@@ -131,6 +138,7 @@ services:
   celery_beat:
     build:
       context: ./backend
+      target: dev
     container_name: dropspace_celery_beat
     restart: unless-stopped
     command: celery -A api beat --loglevel=info
@@ -144,6 +152,7 @@ services:
       POSTGRES_PORT: 5432
       DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
       DJANGO_DEBUG: ${DJANGO_DEBUG}
+      JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:-}
       AWS_STORAGE_BUCKET_NAME: ${AWS_STORAGE_BUCKET_NAME}
       AWS_S3_ENDPOINT_URL: ${AWS_S3_ENDPOINT_URL}
       AWS_S3_REGION_NAME: ${AWS_S3_REGION_NAME}

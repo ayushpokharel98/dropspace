@@ -31,9 +31,17 @@ export interface UserDetail {
   is_verified: boolean;
   profile_picture: string | null;
 }
-export interface ProfileUpdatePayload {
+export interface RegisterPayload {
   username: string;
   email: string;
+  first_name: string;
+  last_name: string;
+  password: string;
+}
+
+export interface ProfileUpdatePayload {
+  username: string;
+  email?: string;
   first_name: string;
   last_name: string;
   gender: string;

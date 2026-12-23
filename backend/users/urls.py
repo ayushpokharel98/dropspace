@@ -1,23 +1,25 @@
 from django.urls import path
 
 from .views import (
-    csrf_view,
-    LoginView,
-    RefreshView,
-    LogoutView,
-    UserDetailView,
-    ProfilePictureView,
-    ProfilePictureUploadView,
-    VerifyEmailView,
-    ResendVerificationView,
-    PasswordResetRequestView,
-    PasswordResetConfirmView,
-    EmailChangeRequestView,
     EmailChangeConfirmView,
+    EmailChangeRequestView,
+    LoginView,
+    LogoutView,
+    PasswordResetConfirmView,
+    PasswordResetRequestView,
+    ProfilePictureUploadView,
+    ProfilePictureView,
+    RefreshView,
+    RegisterView,
+    ResendVerificationView,
+    UserDetailView,
+    VerifyEmailView,
+    csrf_view,
 )
 
 urlpatterns = [
     path("csrf/", csrf_view, name="csrf"),
+    path("register/", RegisterView.as_view(), name="register"),
     path("login/", LoginView.as_view(), name="login"),
     path("refresh/", RefreshView.as_view(), name="refresh"),
     path("logout/", LogoutView.as_view(), name="logout"),

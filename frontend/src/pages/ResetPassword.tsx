@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router";
 import { isAxiosError } from "axios";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { AuthHeader } from "../components/auth/AuthHeader";
 import { FormError } from "../components/auth/FormError";
 import { PasswordField } from "../components/PasswordField";
@@ -14,27 +14,23 @@ const ResetPassword = () => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [token, setToken] = useState<string>("");
+  // Read token synchronously from URL hash so we don't redirect before useEffect fires.
+  const [token] = useState<string>(() => {
+    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
+    return hashParams.get("token") ?? "";
+  });
 
   useEffect(() => {
-    const hashParams = new URLSearchParams(location.hash.replace(/^#/, ""));
-
-    const extractedToken = hashParams.get("token");
-
-    if (extractedToken) {
-      setToken(extractedToken);
-
-      navigate(location.pathname + location.search, {
-        replace: true,
-      });
+    if (location.hash) {
+      window.history.replaceState(null, "", location.pathname + location.search);
     }
-  }, [location.hash, location.pathname, location.search, navigate]);
+  }, [location.hash, location.pathname, location.search]);
 
   const {
     handleSubmit,
     register,
     setError,
-    watch,
+    control,
     formState: { errors, isSubmitting },
   } = useForm<ResetPasswordValues>({
     defaultValues: {
@@ -42,7 +38,7 @@ const ResetPassword = () => {
     },
   });
 
-  const new_password = watch("new_password");
+  const new_password = useWatch({ control, name: "new_password", defaultValue: "" });
 
   const onSubmit = async (values: ResetPasswordValues) => {
     if (!token) {
@@ -73,10 +69,10 @@ const ResetPassword = () => {
           return;
         }
 
-        if(data.detail){
+        if (data.detail) {
           navigate("/login", {
             replace: true,
-            state: {error: data.detail}
+            state: { error: data.detail },
           });
           return;
         }
@@ -96,17 +92,21 @@ const ResetPassword = () => {
           });
           return;
         }
-          navigate("/login", {
-            replace: true,
-            state: { error: "We can't complete this process right now. Please try again later!" },
-          });
-          return;
-      } else {
-        setError("root", {
-          message:
-            "We can't complete this process right now. Please try again later!",
+
+        navigate("/login", {
+          replace: true,
+          state: {
+            error:
+              "We can't complete this process right now. Please try again later!",
+          },
         });
+        return;
       }
+
+      setError("root", {
+        message:
+          "We can't complete this process right now. Please try again later!",
+      });
     }
   };
 
@@ -141,7 +141,7 @@ const ResetPassword = () => {
       </form>
     </div>
   ) : (
-    <Navigate to="/" replace />
+    <Navigate to="/login" replace />
   );
 };
 

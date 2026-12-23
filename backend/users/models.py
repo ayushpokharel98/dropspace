@@ -1,7 +1,9 @@
 import uuid
-from django.db import models
-from django.contrib.auth.models import AbstractUser
+
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+from django.db.models.functions import Collate, Lower
 from django.utils import timezone
 
 
@@ -16,7 +18,6 @@ class CustomUser(AbstractUser):
         NOT_SPECIFIED = "not specified", "Not Specified"
 
     username = models.CharField(max_length=20, unique=True)
-
     email = models.EmailField(unique=True)
 
     first_name = models.CharField(max_length=25)
@@ -38,14 +39,41 @@ class CustomUser(AbstractUser):
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = ["username"]
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                Lower("email"),
+                name="unique_customuser_email_ci",
+            ),
+            models.UniqueConstraint(
+                Lower("username"),
+                name="unique_customuser_username_ci",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                Collate(Lower("username"), "C"),
+                name="user_username_lower_pat_idx",
+            ),
+            models.Index(
+                Collate(Lower("first_name"), "C"),
+                name="user_fname_lower_pat_idx",
+            ),
+            models.Index(
+                Collate(Lower("last_name"), "C"),
+                name="user_lname_lower_pat_idx",
+            ),
+        ]
+
     @property
     def full_name(self):
-        return f"{self.first_name} {self.last_name}"
+        return f"{self.first_name} {self.last_name}".strip()
 
     def save(self, *args, **kwargs):
         if self.email:
             self.email = self.email.strip().lower()
-
+        if self.username:
+            self.username = self.username.strip()
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -90,7 +118,6 @@ class ActionToken(models.Model):
     @property
     def is_valid(self):
         now = timezone.now()
-
         return (
             self.used_at is None and self.revoked_at is None and self.expires_at > now
         )

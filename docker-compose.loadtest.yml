@@ -1,0 +1,150 @@
+services:
+  db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: dropspace_lt
+      POSTGRES_USER: lt_user
+      POSTGRES_PASSWORD: lt_password_123
+    tmpfs:
+      - /var/lib/postgresql
+    networks:
+      - lt_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lt_user -d dropspace_lt"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=256MB"]
+
+  redis:
+    image: redis:7-alpine
+    networks:
+      - lt_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  rustfs:
+    image: rustfs/rustfs:1.0.5
+    command: ["/data"]
+    ports:
+      - "127.0.0.1:29000:9000"
+    environment:
+      RUSTFS_ACCESS_KEY: lt_access_key
+      RUSTFS_SECRET_KEY: lt_secret_key_12345
+      RUSTFS_ADDRESS: "0.0.0.0:9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_CORS_ALLOWED_ORIGINS: "http://localhost:28080"
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    volumes:
+      - lt_rustfs_data:/data
+    networks:
+      - lt_net
+
+  backend:
+    build:
+      context: ./backend
+      target: prod
+    environment:
+      POSTGRES_DB: dropspace_lt
+      POSTGRES_USER: lt_user
+      POSTGRES_PASSWORD: lt_password_123
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DB_CONN_MAX_AGE: "60"
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: loadtest-only-secret-key-012345678901234567890123456789
+      JWT_SIGNING_KEY: loadtest-only-jwt-key-987654321098765432109876543210
+      SHARE_LINK_ENCRYPTION_KEY: wK7xN9pQ2rS4tU6vW8xY0zA1bC3dE5fG7hI9jK1lM3o=
+      DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,backend,host.docker.internal"
+      CORS_ALLOWED_ORIGINS: "http://localhost:28080"
+      CSRF_TRUSTED_ORIGINS: "http://localhost:28080"
+      DJANGO_SECURE_SSL_REDIRECT: "0"
+      JWT_COOKIE_SECURE: "0"
+      CSRF_COOKIE_SECURE: "0"
+      SESSION_COOKIE_SECURE: "0"
+      AWS_STORAGE_BUCKET_NAME: dropspace-lt
+      AWS_S3_ENDPOINT_URL: http://rustfs:9000
+      AWS_S3_PUBLIC_ENDPOINT_URL: http://rustfs:9000
+      AWS_S3_REGION_NAME: us-east-1
+      AWS_ACCESS_KEY_ID: lt_access_key
+      AWS_SECRET_ACCESS_KEY: lt_secret_key_12345
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      REDIS_CACHE_URL: redis://redis:6379/2
+      EMAIL_BACKEND: django.core.mail.backends.dummy.EmailBackend
+      FRONTEND_URL: http://localhost:28080
+      # Relax throttle ceilings inside isolated load-test stack only so we measure
+      # true backend/DB/storage capacity rather than intentional 429 rate limits.
+      THROTTLE_AUTH_LOGIN: "10000/min"
+      THROTTLE_PUBLIC_SHARE_READ: "50000/min"
+      THROTTLE_PUBLIC_SHARE_DOWNLOAD: "50000/min"
+      THROTTLE_DRIVE_SEARCH: "50000/min"
+      THROTTLE_SHARE_USER_SEARCH: "50000/min"
+      THROTTLE_SHARE_CREATE: "50000/min"
+      THROTTLE_OWNER_PUBLIC_LINK: "50000/min"
+      DJANGO_LOG_LEVEL: WARNING
+    ports:
+      - "127.0.0.1:28000:8000"
+    networks:
+      - lt_net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/').read()\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  celery:
+    build:
+      context: ./backend
+      target: prod
+    command: ["celery", "-A", "api", "worker", "--loglevel=warning", "--concurrency=4"]
+    environment:
+      POSTGRES_DB: dropspace_lt
+      POSTGRES_USER: lt_user
+      POSTGRES_PASSWORD: lt_password_123
+      POSTGRES_HOST: db
+      POSTGRES_PORT: "5432"
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: loadtest-only-secret-key-012345678901234567890123456789
+      JWT_SIGNING_KEY: loadtest-only-jwt-key-987654321098765432109876543210
+      SHARE_LINK_ENCRYPTION_KEY: wK7xN9pQ2rS4tU6vW8xY0zA1bC3dE5fG7hI9jK1lM3o=
+      DJANGO_ALLOWED_HOSTS: "localhost,127.0.0.1,backend"
+      CORS_ALLOWED_ORIGINS: "http://localhost:28080"
+      CSRF_TRUSTED_ORIGINS: "http://localhost:28080"
+      AWS_STORAGE_BUCKET_NAME: dropspace-lt
+      AWS_S3_ENDPOINT_URL: http://rustfs:9000
+      AWS_S3_PUBLIC_ENDPOINT_URL: http://rustfs:9000
+      AWS_S3_REGION_NAME: us-east-1
+      AWS_ACCESS_KEY_ID: lt_access_key
+      AWS_SECRET_ACCESS_KEY: lt_secret_key_12345
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      REDIS_CACHE_URL: redis://redis:6379/2
+      EMAIL_BACKEND: django.core.mail.backends.dummy.EmailBackend
+      FRONTEND_URL: http://localhost:28080
+    networks:
+      - lt_net
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+
+networks:
+  lt_net:
+    driver: bridge
+
+volumes:
+  lt_rustfs_data:

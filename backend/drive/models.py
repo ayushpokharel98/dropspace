@@ -1,10 +1,11 @@
 import uuid
+
 from django.conf import settings
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Lower
 from django.utils import timezone
-from django.core.exceptions import ObjectDoesNotExist, ValidationError
 
 
 class Folder(models.Model):
@@ -52,8 +53,16 @@ class Folder(models.Model):
                 name="drive_folder_tree_idx",
             ),
             models.Index(
+                fields=["owner", "parent", "is_trashed", "name", "id"],
+                name="drive_folder_list_keyset_idx",
+            ),
+            models.Index(
                 fields=["owner", "is_trashed", "is_starred"],
                 name="drive_folder_flags_idx",
+            ),
+            models.Index(
+                fields=["owner", "is_trashed", "-trashed_at", "-id"],
+                name="drive_folder_trash_keyset_idx",
             ),
         ]
 
@@ -64,6 +73,7 @@ class Folder(models.Model):
 class FileObject(models.Model):
     class Status(models.TextChoices):
         UPLOADING = "uploading", "Uploading"
+        FINALIZING = "finalizing", "Finalizing"
         COMPLETED = "completed", "Completed"
         ABORTED = "aborted", "Aborted"
 
@@ -115,8 +125,20 @@ class FileObject(models.Model):
                 name="drive_file_folder_idx",
             ),
             models.Index(
+                fields=["owner", "folder", "status", "is_trashed", "-created_at", "-id"],
+                name="drive_file_list_keyset_idx",
+            ),
+            models.Index(
                 fields=["owner", "status", "is_trashed", "updated_at"],
                 name="drive_file_recent_idx",
+            ),
+            models.Index(
+                fields=["owner", "status"],
+                name="drive_file_quota_idx",
+            ),
+            models.Index(
+                fields=["owner", "is_trashed", "-trashed_at", "-id"],
+                name="drive_file_trash_keyset_idx",
             ),
             models.Index(
                 fields=["status", "created_at"],
@@ -132,6 +154,115 @@ class FileObject(models.Model):
 
     def __str__(self) -> str:
         return f"{self.owner_id}:{self.original_name} ({self.status})"
+
+
+class PendingStorageCleanup(models.Model):
+    """Durable outbox for retryable, idempotent RustFS object/multipart cleanup."""
+
+    class Action(models.TextChoices):
+        DELETE_OBJECT = "delete_object", "Delete object"
+        ABORT_MULTIPART = "abort_multipart", "Abort multipart upload"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    object_key = models.CharField(max_length=512)
+    upload_id = models.CharField(max_length=255, blank=True, default="")
+    action = models.CharField(
+        max_length=24,
+        choices=Action.choices,
+        default=Action.DELETE_OBJECT,
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    attempts = models.PositiveIntegerField(default=0)
+    max_attempts = models.PositiveIntegerField(default=10)
+    next_retry_at = models.DateTimeField(default=timezone.now)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["status", "next_retry_at"],
+                name="storage_cleanup_due_idx",
+            ),
+            models.Index(
+                fields=["object_key"],
+                name="storage_cleanup_key_idx",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.action}:{self.object_key} ({self.status})"
+
+
+class ZipExportJob(models.Model):
+    """Tracks asynchronous background folder ZIP archives stored temporarily in RustFS."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        READY = "ready", "Ready"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    folder = models.ForeignKey(
+        Folder,
+        on_delete=models.CASCADE,
+        related_name="zip_export_jobs",
+    )
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="zip_export_jobs",
+    )
+    share_link = models.ForeignKey(
+        "ShareLink",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="zip_export_jobs",
+    )
+    user_share = models.ForeignKey(
+        "UserShare",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="zip_export_jobs",
+    )
+    object_key = models.CharField(max_length=512, blank=True, default="")
+    zip_filename = models.CharField(max_length=255, blank=True, default="")
+    zip_size = models.BigIntegerField(default=0)
+    error_message = models.TextField(blank=True, default="")
+    expires_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=["status", "expires_at"],
+                name="zip_export_status_exp_idx",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"ZipExportJob({self.pk}, {self.status})"
 
 
 class ShareLink(models.Model):
@@ -155,6 +286,35 @@ class ShareLink(models.Model):
     password = models.CharField(max_length=128, null=True, blank=True)
     allow_download = models.BooleanField(default=True)
 
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    (Q(shared_folder__isnull=False) & Q(shared_file__isnull=True))
+                    | (Q(shared_folder__isnull=True) & Q(shared_file__isnull=False))
+                ),
+                name="sharelink_exactly_one_target",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["created_by", "-created_at", "-id"],
+                name="sharelink_owner_created_idx",
+            ),
+            models.Index(
+                fields=["shared_folder", "revoked_at"],
+                name="sharelink_folder_active_idx",
+            ),
+            models.Index(
+                fields=["shared_file", "revoked_at"],
+                name="sharelink_file_active_idx",
+            ),
+            models.Index(
+                fields=["expires_at"],
+                name="sharelink_expires_idx",
+            ),
+        ]
+
     @property
     def target(self):
         if self.shared_folder_id:
@@ -171,6 +331,8 @@ class ShareLink(models.Model):
             return False
         target = self.target
         if target is None or target.is_trashed:
+            return False
+        if self.shared_file_id and target.status != FileObject.Status.COMPLETED:
             return False
         return True
 
@@ -195,10 +357,19 @@ class ShareLink(models.Model):
         except ObjectDoesNotExist:
             return
 
-        if target and target.is_trashed:
+        if target is None:
+            return
+
+        if target.is_trashed:
             raise ValidationError(
                 "Cannot create or keep an active share link for a trashed item."
             )
+
+        if self.shared_folder_id and target.is_root:
+            raise ValidationError("The root 'My Drive' folder cannot be shared.")
+
+        if self.shared_file_id and target.status != FileObject.Status.COMPLETED:
+            raise ValidationError("Only completed files can be shared.")
 
     def save(self, *args, **kwargs):
         self.full_clean()

@@ -27,6 +27,8 @@ from drive.views import (
     PublicShareLinkVerifyView,
     PublicShareLinkPreviewView,
     PublicShareLinkDownloadView,
+    PublicShareZipExportCreateView,
+    PublicShareZipExportStatusView,
     ShareUserSearchView,
     UserShareCreateView,
     ResourceShareAccessListView,
@@ -38,6 +40,8 @@ from drive.views import (
     SharedWithMeItemDetailView,
     SharedWithMePreviewView,
     SharedWithMeDownloadView,
+    SharedWithMeZipExportCreateView,
+    SharedWithMeZipExportStatusView,
 )
 
 urlpatterns = [
@@ -143,6 +147,16 @@ urlpatterns = [
         PublicShareLinkDownloadView.as_view(),
         name="share_public_link_download",
     ),
+    path(
+        "share/public/<str:raw_token>/download/zip/",
+        PublicShareZipExportCreateView.as_view(),
+        name="share_public_link_zip_create",
+    ),
+    path(
+        "share/public/<str:raw_token>/download/zip/<uuid:job_id>/",
+        PublicShareZipExportStatusView.as_view(),
+        name="share_public_link_zip_status",
+    ),
     # User-to-User Sharing (Permission-based, no password required)
     path(
         "share/users/",
@@ -198,5 +212,15 @@ urlpatterns = [
         "share/users/<uuid:share_id>/download/",
         SharedWithMeDownloadView.as_view(),
         name="share_with_me_download",
+    ),
+    path(
+        "share/users/<uuid:share_id>/download/zip/",
+        SharedWithMeZipExportCreateView.as_view(),
+        name="share_with_me_zip_create",
+    ),
+    path(
+        "share/users/<uuid:share_id>/download/zip/<uuid:job_id>/",
+        SharedWithMeZipExportStatusView.as_view(),
+        name="share_with_me_zip_status",
     ),
 ]

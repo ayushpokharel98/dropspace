@@ -1,25 +1,33 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import logging
 import math
 import os
 import re
 import tempfile
 import zipfile
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
 from uuid import UUID
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password, make_password
 from django.core import signing
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.db.models import BooleanField, Count, Exists, OuterRef, Q, Sum, Value
-from django.db.models.functions import Lower
+from django.db.models.functions import Collate, Lower
 from django.utils import timezone
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
-from django.contrib.auth.hashers import make_password, check_password
-from users.utils.action_tokens import generate_action_token, hash_action_token
 from django.utils.timezone import timedelta
+from rest_framework.exceptions import (
+    APIException,
+    NotFound,
+    PermissionDenied,
+    ValidationError,
+)
 
 from api.storage import (
     ObjectNotFoundError,
@@ -38,10 +46,41 @@ from api.storage import (
     list_uploaded_parts,
 )
 from drive.crypto import encrypt_share_token
-from drive.models import FileObject, Folder, ShareLink, UserShare
+from drive.models import (
+    FileObject,
+    Folder,
+    PendingStorageCleanup,
+    ShareLink,
+    UserShare,
+    ZipExportJob,
+)
+from users.utils.action_tokens import generate_action_token, hash_action_token
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
+
+
+class UploadConflictError(APIException):
+    status_code = 409
+    default_detail = "Upload finalization is already in progress."
+    default_code = "upload_conflict"
+
+
+class ZipTooLargeForSyncError(APIException):
+    status_code = 413
+    default_detail = (
+        "Folder is too large for synchronous ZIP download. "
+        "Start an asynchronous ZIP export instead."
+    )
+    default_code = "zip_too_large"
+
+
+class ZipBusyError(APIException):
+    status_code = 503
+    default_detail = (
+        "Too many concurrent ZIP downloads are in progress. Please retry shortly."
+    )
+    default_code = "zip_busy"
 
 ROOT_FOLDER_NAME = "My Drive"
 MAX_FOLDER_DEPTH = 40
@@ -300,7 +339,9 @@ def resolve_folder_for_user(
     except (ValueError, TypeError) as exc:
         raise NotFound("Folder not found.") from exc
 
-    qs = Folder.objects.filter(owner=user, pk=folder_uuid)
+    qs = Folder.objects.select_related(
+        "parent__parent__parent__parent"
+    ).filter(owner=user, pk=folder_uuid)
     if not include_trashed:
         qs = qs.filter(is_trashed=False)
 
@@ -439,25 +480,32 @@ def resolve_unique_file_name(
 
 def get_storage_usage(user) -> dict:
     quota_bytes = int(settings.DRIVE_USER_QUOTA_BYTES)
-    completed_bytes = (
-        FileObject.objects.filter(
-            owner=user,
-            status=FileObject.Status.COMPLETED,
-        ).aggregate(total=Sum("size"))["total"]
-        or 0
+    agg = FileObject.objects.filter(
+        owner=user,
+        status__in=[
+            FileObject.Status.COMPLETED,
+            FileObject.Status.UPLOADING,
+            FileObject.Status.FINALIZING,
+        ],
+    ).aggregate(
+        used=Sum("size", filter=Q(status=FileObject.Status.COMPLETED)),
+        pending=Sum(
+            "size",
+            filter=Q(
+                status__in=[
+                    FileObject.Status.UPLOADING,
+                    FileObject.Status.FINALIZING,
+                ]
+            ),
+        ),
     )
-    pending_bytes = (
-        FileObject.objects.filter(
-            owner=user,
-            status=FileObject.Status.UPLOADING,
-        ).aggregate(total=Sum("size"))["total"]
-        or 0
-    )
+    used_bytes = int(agg["used"] or 0)
+    pending_bytes = int(agg["pending"] or 0)
     return {
-        "used_bytes": int(completed_bytes),
-        "pending_bytes": int(pending_bytes),
+        "used_bytes": used_bytes,
+        "pending_bytes": pending_bytes,
         "quota_bytes": quota_bytes,
-        "available_bytes": max(0, quota_bytes - int(completed_bytes)),
+        "available_bytes": max(0, quota_bytes - used_bytes - pending_bytes),
     }
 
 
@@ -682,13 +730,13 @@ class DriveFolderService:
         )
 
         deleted_count = len(files_to_clean)
-        folder.delete()
-
         if files_to_clean:
-            from drive.tasks import dispatch_storage_cleanup
+            from drive.tasks import dispatch_pending_cleanups, enqueue_storage_cleanup
 
-            transaction.on_commit(lambda: dispatch_storage_cleanup(files_to_clean))
+            enqueue_storage_cleanup(files_to_clean)
+            transaction.on_commit(dispatch_pending_cleanups)
 
+        folder.delete()
         return deleted_count
 
 
@@ -836,11 +884,11 @@ class DriveFileService:
             "upload_id": file_obj.upload_id,
             "status": file_obj.status,
         }
+        from drive.tasks import dispatch_pending_cleanups, enqueue_storage_cleanup
+
+        enqueue_storage_cleanup([item])
         file_obj.delete()
-
-        from drive.tasks import dispatch_storage_cleanup
-
-        transaction.on_commit(lambda: dispatch_storage_cleanup([item]))
+        transaction.on_commit(dispatch_pending_cleanups)
 
     @staticmethod
     @transaction.atomic
@@ -869,9 +917,10 @@ class DriveFileService:
             ).delete()
 
         if files_to_clean:
-            from drive.tasks import dispatch_storage_cleanup
+            from drive.tasks import dispatch_pending_cleanups, enqueue_storage_cleanup
 
-            transaction.on_commit(lambda: dispatch_storage_cleanup(files_to_clean))
+            enqueue_storage_cleanup(files_to_clean)
+            transaction.on_commit(dispatch_pending_cleanups)
 
         return len(files_to_clean)
 
@@ -890,10 +939,19 @@ class DriveFileService:
         safe_content_type = (
             file_obj.mime_type if allow_inline else "application/octet-stream"
         )
+        expires_in = int(
+            getattr(
+                settings,
+                "DRIVE_PRESIGNED_PREVIEW_EXPIRY"
+                if allow_inline
+                else "DRIVE_PRESIGNED_OWNER_DOWNLOAD_EXPIRY",
+                600,
+            )
+        )
 
         url = generate_download_url(
             file_obj.object_key,
-            expires_in=900,
+            expires_in=expires_in,
             download_filename=file_obj.original_name,
             inline=allow_inline,
             response_content_type=file_obj.mime_type if allow_inline else None,
@@ -903,7 +961,7 @@ class DriveFileService:
             "filename": file_obj.original_name,
             "mime_type": safe_content_type,
             "inline": allow_inline,
-            "expires_in": 900,
+            "expires_in": expires_in,
         }
 
 
@@ -913,6 +971,21 @@ class DriveFileService:
 
 
 class DriveUploadService:
+    @staticmethod
+    def _expected_part_length(file_obj: FileObject, part_number: int) -> int:
+        if not file_obj.part_size or file_obj.part_size <= 0:
+            return int(file_obj.size)
+        if part_number < file_obj.total_parts:
+            return int(file_obj.part_size)
+        remainder = int(file_obj.size) - (file_obj.total_parts - 1) * int(
+            file_obj.part_size
+        )
+        return max(0, remainder)
+
+    @staticmethod
+    def _normalize_etag(raw: str) -> str:
+        return (raw or "").strip().strip('"').lower()
+
     @staticmethod
     def initiate_upload(
         user,
@@ -933,6 +1006,13 @@ class DriveUploadService:
 
         ensure_bucket_ready()
 
+        threshold = int(settings.DRIVE_MULTIPART_THRESHOLD_BYTES)
+        is_multipart = size >= threshold
+        part_size = compute_part_size(size) if is_multipart else None
+        total_parts = max(1, math.ceil(size / part_size)) if part_size else 1
+
+        # Keep DB lock strictly around quota reservation + FileObject creation
+        # (never hold row locks during RustFS network calls).
         with transaction.atomic():
             User.objects.select_for_update().get(pk=user.pk)
             folder = resolve_folder_for_user(user, folder_id, include_trashed=False)
@@ -960,42 +1040,6 @@ class DriveUploadService:
                 extension=ext,
             )
 
-            threshold = int(settings.DRIVE_MULTIPART_THRESHOLD_BYTES)
-            is_multipart = size >= threshold
-
-            if not is_multipart:
-                file_obj = FileObject.objects.create(
-                    owner=user,
-                    folder=folder,
-                    original_name=unique_name,
-                    object_key=object_key,
-                    mime_type=content_type,
-                    size=size,
-                    status=FileObject.Status.UPLOADING,
-                )
-                upload_url = generate_upload_url(
-                    object_key,
-                    content_type=content_type,
-                    expires_in=900,
-                )
-                return {
-                    "file_id": str(file_obj.pk),
-                    "folder_id": str(folder.pk),
-                    "filename": unique_name,
-                    "mime_type": content_type,
-                    "mode": "single",
-                    "upload_url": upload_url,
-                    "part_size": None,
-                    "total_parts": 1,
-                }
-
-            part_size = compute_part_size(size)
-            total_parts = max(1, math.ceil(size / part_size))
-            upload_id = create_multipart_upload(
-                object_key,
-                content_type=content_type,
-            )
-
             file_obj = FileObject.objects.create(
                 owner=user,
                 folder=folder,
@@ -1004,23 +1048,89 @@ class DriveUploadService:
                 mime_type=content_type,
                 size=size,
                 part_size=part_size,
-                upload_id=upload_id,
+                upload_id="",
                 status=FileObject.Status.UPLOADING,
             )
+
+        if not is_multipart:
+            try:
+                upload_url = generate_upload_url(
+                    object_key,
+                    content_type=content_type,
+                    content_length=size,
+                    expires_in=900,
+                )
+            except StorageError:
+                FileObject.objects.filter(
+                    pk=file_obj.pk, status=FileObject.Status.UPLOADING
+                ).delete()
+                raise
 
             return {
                 "file_id": str(file_obj.pk),
                 "folder_id": str(folder.pk),
                 "filename": unique_name,
                 "mime_type": content_type,
-                "mode": "multipart",
-                "upload_id": upload_id,
-                "part_size": part_size,
-                "total_parts": total_parts,
+                "mode": "single",
+                "upload_url": upload_url,
+                "part_size": None,
+                "total_parts": 1,
             }
 
-    @staticmethod
+        try:
+            upload_id = create_multipart_upload(
+                object_key,
+                content_type=content_type,
+            )
+        except StorageError:
+            FileObject.objects.filter(
+                pk=file_obj.pk, status=FileObject.Status.UPLOADING
+            ).delete()
+            raise
+
+        try:
+            updated = FileObject.objects.filter(
+                pk=file_obj.pk, status=FileObject.Status.UPLOADING
+            ).update(upload_id=upload_id, updated_at=timezone.now())
+        except Exception:
+            _enqueue_and_dispatch_cleanup(
+                [
+                    {
+                        "object_key": object_key,
+                        "upload_id": upload_id,
+                        "action": PendingStorageCleanup.Action.ABORT_MULTIPART,
+                    }
+                ]
+            )
+            raise
+
+        if updated == 0:
+            # Session was concurrently aborted/deleted while RustFS was creating it.
+            _enqueue_and_dispatch_cleanup(
+                [
+                    {
+                        "object_key": object_key,
+                        "upload_id": upload_id,
+                        "action": PendingStorageCleanup.Action.ABORT_MULTIPART,
+                    }
+                ]
+            )
+            raise ValidationError({"detail": "Upload session was canceled."})
+
+        return {
+            "file_id": str(file_obj.pk),
+            "folder_id": str(folder.pk),
+            "filename": unique_name,
+            "mime_type": content_type,
+            "mode": "multipart",
+            "upload_id": upload_id,
+            "part_size": part_size,
+            "total_parts": total_parts,
+        }
+
+    @classmethod
     def generate_part_urls(
+        cls,
         user,
         *,
         file_id: UUID,
@@ -1043,10 +1153,12 @@ class DriveUploadService:
                         "part_numbers": f"Part number {part_num} is out of range (1..{max_part})."
                     }
                 )
+            expected_len = cls._expected_part_length(file_obj, part_num)
             urls[str(part_num)] = generate_part_upload_url(
                 object_key=file_obj.object_key,
                 upload_id=file_obj.upload_id,
                 part_number=part_num,
+                content_length=expected_len,
                 expires_in=3600,
             )
 
@@ -1080,7 +1192,8 @@ class DriveUploadService:
                 )
             except ObjectNotFoundError:
                 file_obj.status = FileObject.Status.ABORTED
-                file_obj.save(update_fields=["status", "updated_at"])
+                file_obj.upload_id = ""
+                file_obj.save(update_fields=["status", "upload_id", "updated_at"])
                 raise NotFound("Multipart upload expired or no longer exists.")
 
         return {
@@ -1095,70 +1208,147 @@ class DriveUploadService:
             "uploaded_parts": uploaded_parts,
         }
 
-    @staticmethod
+    @classmethod
     def complete_upload(
+        cls,
         user,
         *,
         file_id: UUID,
         parts: list[dict] | None = None,
     ) -> FileObject:
-        file_obj = FileObject.objects.filter(owner=user, pk=file_id).first()
-        if not file_obj:
-            raise NotFound("Upload session not found.")
+        # Phase 1: short atomic transition UPLOADING -> FINALIZING
+        with transaction.atomic():
+            file_obj = (
+                FileObject.objects.select_for_update()
+                .filter(owner=user, pk=file_id)
+                .first()
+            )
+            if not file_obj:
+                raise NotFound("Upload session not found.")
+            if file_obj.status == FileObject.Status.COMPLETED:
+                return file_obj
+            if file_obj.status == FileObject.Status.FINALIZING:
+                raise UploadConflictError()
+            if file_obj.status != FileObject.Status.UPLOADING:
+                raise ValidationError({"detail": "Upload session is no longer active."})
 
-        if file_obj.status == FileObject.Status.COMPLETED:
-            return file_obj
-        if file_obj.status != FileObject.Status.UPLOADING:
-            raise ValidationError({"detail": "Upload session is no longer active."})
+            file_obj.status = FileObject.Status.FINALIZING
+            file_obj.save(update_fields=["status", "updated_at"])
 
-        if file_obj.upload_id:
+            object_key = file_obj.object_key
+            upload_id = file_obj.upload_id
+            declared_size = int(file_obj.size)
             expected_total = file_obj.total_parts
-            client_parts = parts or []
-            needs_reconcile = len(client_parts) != expected_total or any(
-                not p.get("ETag") for p in client_parts
-            )
 
-            if needs_reconcile:
-                server_parts = list_uploaded_parts(
-                    object_key=file_obj.object_key,
-                    upload_id=file_obj.upload_id,
-                )
-                final_parts = [
-                    {"PartNumber": int(p["PartNumber"]), "ETag": p["ETag"]}
-                    for p in server_parts
-                ]
-            else:
-                final_parts = sorted(
-                    [
-                        {"PartNumber": int(p["PartNumber"]), "ETag": str(p["ETag"])}
-                        for p in client_parts
-                    ],
-                    key=lambda item: item["PartNumber"],
-                )
+        def _revert_to_uploading() -> None:
+            FileObject.objects.filter(
+                pk=file_obj.pk, status=FileObject.Status.FINALIZING
+            ).update(status=FileObject.Status.UPLOADING, updated_at=timezone.now())
 
-            if len(final_parts) != expected_total:
-                raise ValidationError(
-                    {
-                        "detail": (
-                            f"Upload incomplete: received {len(final_parts)} of {expected_total} parts."
-                        )
-                    }
-                )
-
-            complete_multipart_upload(
-                object_key=file_obj.object_key,
-                upload_id=file_obj.upload_id,
-                parts=final_parts,
-            )
-
+        # Phase 2: validate & finalize in RustFS outside DB locks
         try:
-            meta = get_object_metadata(file_obj.object_key)
-        except ObjectNotFoundError as exc:
-            raise ValidationError(
-                {"detail": "Uploaded file could not be found in storage."}
-            ) from exc
+            if upload_id:
+                client_parts = parts or []
+                client_etag_map: dict[int, str] = {}
+                if client_parts:
+                    seen_nums: set[int] = set()
+                    for item in client_parts:
+                        pnum = int(item["PartNumber"])
+                        if pnum < 1 or pnum > expected_total:
+                            raise ValidationError(
+                                {
+                                    "parts": (
+                                        f"Part number {pnum} is out of range (1..{expected_total})."
+                                    )
+                                }
+                            )
+                        if pnum in seen_nums:
+                            raise ValidationError(
+                                {"parts": f"Duplicate part number {pnum}."}
+                            )
+                        seen_nums.add(pnum)
+                        raw_etag = str(item.get("ETag") or "").strip()
+                        if raw_etag:
+                            client_etag_map[pnum] = cls._normalize_etag(raw_etag)
 
-        actual_size = int(meta.get("ContentLength", 0))
+                # Always consult RustFS as the source of truth for uploaded parts
+                server_parts = list_uploaded_parts(
+                    object_key=object_key,
+                    upload_id=upload_id,
+                )
+                server_by_num = {int(p["PartNumber"]): p for p in server_parts}
+                expected_nums = set(range(1, expected_total + 1))
+
+                if set(server_by_num.keys()) != expected_nums:
+                    raise ValidationError(
+                        {
+                            "detail": (
+                                f"Upload incomplete: received {len(server_by_num)} "
+                                f"of {expected_total} expected parts."
+                            )
+                        }
+                    )
+
+                final_parts: list[dict] = []
+                total_server_size = 0
+                for pnum in range(1, expected_total + 1):
+                    sp = server_by_num[pnum]
+                    server_etag = cls._normalize_etag(str(sp.get("ETag") or ""))
+                    if not server_etag:
+                        raise ValidationError(
+                            {"detail": f"Part {pnum} is missing an ETag in storage."}
+                        )
+                    if pnum in client_etag_map and client_etag_map[pnum] != server_etag:
+                        raise ValidationError(
+                            {"parts": f"ETag mismatch for part {pnum}."}
+                        )
+                    part_len = int(sp.get("Size") or 0)
+                    expected_len = cls._expected_part_length(file_obj, pnum)
+                    if part_len > 0 and expected_len > 0 and part_len != expected_len:
+                        raise ValidationError(
+                            {
+                                "detail": (
+                                    f"Part {pnum} size mismatch: expected {expected_len} "
+                                    f"bytes, got {part_len} bytes."
+                                )
+                            }
+                        )
+                    total_server_size += part_len
+                    final_parts.append({"PartNumber": pnum, "ETag": sp["ETag"]})
+
+                if declared_size > 0 and total_server_size > 0 and total_server_size != declared_size:
+                    raise ValidationError(
+                        {
+                            "detail": (
+                                f"Uploaded multipart size ({total_server_size}) does not "
+                                f"match declared size ({declared_size})."
+                            )
+                        }
+                    )
+
+                complete_multipart_upload(
+                    object_key=object_key,
+                    upload_id=upload_id,
+                    parts=final_parts,
+                )
+
+            try:
+                meta = get_object_metadata(object_key)
+            except ObjectNotFoundError as exc:
+                raise ValidationError(
+                    {"detail": "Uploaded file could not be found in storage."}
+                ) from exc
+
+            actual_size = int(meta.get("ContentLength", 0))
+        except Exception:
+            _revert_to_uploading()
+            raise
+
+        # Phase 3: short atomic quota enforcement + completion.
+        # IMPORTANT: Do NOT raise inside transaction.atomic() when rejecting,
+        # otherwise the ABORTED status and PendingStorageCleanup row would roll back.
+        rejection_error: str | None = None
+        completed_file: FileObject | None = None
 
         with transaction.atomic():
             User.objects.select_for_update().get(pk=user.pk)
@@ -1170,81 +1360,140 @@ class DriveUploadService:
             if locked_file.status == FileObject.Status.COMPLETED:
                 return locked_file
 
-            used_bytes = (
+            agg = (
                 FileObject.objects.filter(
                     owner=user,
-                    status=FileObject.Status.COMPLETED,
-                ).aggregate(total=Sum("size"))["total"]
-                or 0
+                    status__in=[
+                        FileObject.Status.COMPLETED,
+                        FileObject.Status.UPLOADING,
+                        FileObject.Status.FINALIZING,
+                    ],
+                )
+                .exclude(pk=locked_file.pk)
+                .aggregate(
+                    used=Sum("size", filter=Q(status=FileObject.Status.COMPLETED)),
+                    other_pending=Sum(
+                        "size",
+                        filter=Q(
+                            status__in=[
+                                FileObject.Status.UPLOADING,
+                                FileObject.Status.FINALIZING,
+                            ]
+                        ),
+                    ),
+                )
             )
+            used_bytes = int(agg["used"] or 0)
+            other_pending_bytes = int(agg["other_pending"] or 0)
             quota_bytes = int(settings.DRIVE_USER_QUOTA_BYTES)
 
-            if int(used_bytes) + actual_size > quota_bytes:
+            if used_bytes + other_pending_bytes + actual_size > quota_bytes:
+                rejection_error = (
+                    "Storage quota exceeded. Uploaded file was discarded."
+                )
+
+            if rejection_error:
                 locked_file.status = FileObject.Status.ABORTED
                 locked_file.upload_id = ""
                 locked_file.save(update_fields=["status", "upload_id", "updated_at"])
-                transaction.on_commit(
-                    lambda: _safe_delete_object(locked_file.object_key)
-                )
-                raise ValidationError(
-                    {"detail": "Storage quota exceeded. Uploaded file was discarded."}
+                from drive.tasks import (
+                    dispatch_pending_cleanups,
+                    enqueue_storage_cleanup,
                 )
 
-            target_folder = locked_file.folder
-            if target_folder.is_trashed:
-                target_folder = get_or_create_root_folder(user)
+                enqueue_storage_cleanup(
+                    [
+                        {
+                            "object_key": locked_file.object_key,
+                            "action": PendingStorageCleanup.Action.DELETE_OBJECT,
+                        }
+                    ]
+                )
+                transaction.on_commit(dispatch_pending_cleanups)
+            else:
+                target_folder = locked_file.folder
+                if target_folder.is_trashed:
+                    target_folder = get_or_create_root_folder(user)
 
-            final_name = resolve_unique_file_name(
-                user,
-                target_folder,
-                locked_file.original_name,
-                include_uploading=False,
-                exclude_id=locked_file.pk,
-            )
+                final_name = resolve_unique_file_name(
+                    user,
+                    target_folder,
+                    locked_file.original_name,
+                    include_uploading=False,
+                    exclude_id=locked_file.pk,
+                )
 
-            locked_file.folder = target_folder
-            locked_file.original_name = final_name
-            locked_file.size = actual_size
-            locked_file.upload_id = ""
-            locked_file.status = FileObject.Status.COMPLETED
-            locked_file.save(
-                update_fields=[
-                    "folder",
-                    "original_name",
-                    "size",
-                    "upload_id",
-                    "status",
-                    "updated_at",
-                ]
-            )
-            return locked_file
+                locked_file.folder = target_folder
+                locked_file.original_name = final_name
+                locked_file.size = actual_size
+                locked_file.upload_id = ""
+                locked_file.status = FileObject.Status.COMPLETED
+                locked_file.save(
+                    update_fields=[
+                        "folder",
+                        "original_name",
+                        "size",
+                        "upload_id",
+                        "status",
+                        "updated_at",
+                    ]
+                )
+                completed_file = locked_file
+
+        if rejection_error:
+            raise ValidationError({"detail": rejection_error})
+
+        return completed_file
 
     @staticmethod
     def abort_upload(user, *, file_id: UUID) -> None:
-        file_obj = FileObject.objects.filter(owner=user, pk=file_id).first()
-        if not file_obj:
-            return
-        if file_obj.status == FileObject.Status.COMPLETED:
-            raise ValidationError({"detail": "Completed upload cannot be aborted."})
+        with transaction.atomic():
+            file_obj = (
+                FileObject.objects.select_for_update()
+                .filter(owner=user, pk=file_id)
+                .first()
+            )
+            if not file_obj:
+                return
+            if file_obj.status == FileObject.Status.COMPLETED:
+                raise ValidationError({"detail": "Completed upload cannot be aborted."})
+            if file_obj.status == FileObject.Status.FINALIZING:
+                raise UploadConflictError(
+                    "Upload is currently finalizing and cannot be aborted."
+                )
 
-        upload_id = file_obj.upload_id
-        object_key = file_obj.object_key
-        file_obj.delete()
+            item = {
+                "object_key": file_obj.object_key,
+                "upload_id": file_obj.upload_id,
+                "status": file_obj.status,
+            }
+            from drive.tasks import dispatch_pending_cleanups, enqueue_storage_cleanup
 
-        if upload_id:
-            try:
-                abort_multipart_upload(object_key=object_key, upload_id=upload_id)
-            except StorageError:
-                logger.warning("Failed to abort multipart upload %s", upload_id)
-        else:
-            _safe_delete_object(object_key)
+            enqueue_storage_cleanup([item])
+            file_obj.delete()
+            transaction.on_commit(dispatch_pending_cleanups)
+
+
+def _enqueue_and_dispatch_cleanup(items: list[dict]) -> None:
+    from drive.tasks import dispatch_pending_cleanups, enqueue_storage_cleanup
+
+    enqueue_storage_cleanup(items)
+    dispatch_pending_cleanups()
 
 
 def _safe_delete_object(object_key: str) -> None:
     try:
         delete_object(object_key)
     except StorageError:
-        logger.warning("Failed to delete storage object %s", object_key)
+        logger.warning("Failed to delete storage object %s; enqueueing retry.", object_key)
+        _enqueue_and_dispatch_cleanup(
+            [
+                {
+                    "object_key": object_key,
+                    "action": PendingStorageCleanup.Action.DELETE_OBJECT,
+                }
+            ]
+        )
 
 
 class DrivePublicShareService:
@@ -1272,21 +1521,35 @@ class DrivePublicShareService:
         shared_file = None
 
         if shared_folder_id:
-            shared_folder = Folder.objects.filter(
-                id=shared_folder_id,
-                owner=user,
-                is_trashed=False,
-            ).first()
+            shared_folder = (
+                Folder.objects.select_related("parent__parent__parent__parent")
+                .filter(
+                    id=shared_folder_id,
+                    owner=user,
+                    is_trashed=False,
+                )
+                .first()
+            )
             if shared_folder is None:
                 raise ValidationError("Folder not found or cannot be shared.")
+            if shared_folder.is_root:
+                raise ValidationError(
+                    "The root 'My Drive' folder cannot be shared."
+                )
+            if _has_trashed_ancestor(shared_folder, user.pk):
+                raise ValidationError("Folder not found or cannot be shared.")
         else:
-            shared_file = FileObject.objects.filter(
-                id=shared_file_id,
-                owner=user,
-                status=FileObject.Status.COMPLETED,
-                is_trashed=False,
-            ).first()
-            if shared_file is None:
+            shared_file = (
+                FileObject.objects.select_related("folder__parent__parent__parent")
+                .filter(
+                    id=shared_file_id,
+                    owner=user,
+                    status=FileObject.Status.COMPLETED,
+                    is_trashed=False,
+                )
+                .first()
+            )
+            if shared_file is None or _has_trashed_ancestor(shared_file.folder, user.pk):
                 raise ValidationError("File not found or cannot be shared.")
 
         raw_token, token_hash = generate_action_token()
@@ -1486,26 +1749,39 @@ class DrivePublicShareService:
         token_hash = hash_action_token(raw_token)
         link = (
             ShareLink.objects.select_related(
-                "created_by", "shared_folder", "shared_file"
+                "created_by",
+                "shared_folder__parent__parent__parent",
+                "shared_file__folder__parent__parent__parent",
             )
             .filter(token_hash=token_hash)
             .first()
         )
         if link is None or not link.is_active:
             raise NotFound("Share link not found or no longer active.")
-        if (
-            link.shared_file_id
-            and link.shared_file.status != FileObject.Status.COMPLETED
-        ):
-            raise NotFound("Share link not found or no longer active.")
+        if link.shared_folder_id:
+            if link.shared_folder.is_root or _has_trashed_ancestor(
+                link.shared_folder, link.created_by_id
+            ):
+                raise NotFound("Share link not found or no longer active.")
+        elif link.shared_file_id:
+            if (
+                link.shared_file.status != FileObject.Status.COMPLETED
+                or _has_trashed_ancestor(link.shared_file.folder, link.created_by_id)
+            ):
+                raise NotFound("Share link not found or no longer active.")
         return link
+
+    @staticmethod
+    def _password_state_digest(shared_link: ShareLink) -> str:
+        raw = f"{shared_link.pk}:{shared_link.password or ''}".encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     @classmethod
     def create_unlock_token(cls, shared_link: ShareLink) -> str:
         return signing.dumps(
             {
                 "link_id": str(shared_link.pk),
-                "pw": (shared_link.password or "")[:16],
+                "pw_sig": cls._password_state_digest(shared_link),
             },
             salt=cls.UNLOCK_TOKEN_SALT,
         )
@@ -1528,9 +1804,12 @@ class DrivePublicShareService:
             )
         except (signing.BadSignature, signing.SignatureExpired):
             return False
+        sig = payload.get("pw_sig")
+        if not isinstance(sig, str):
+            return False
         return (
             payload.get("link_id") == str(shared_link.pk)
-            and payload.get("pw") == (shared_link.password or "")[:16]
+            and hmac.compare_digest(sig, cls._password_state_digest(shared_link))
         )
 
     @classmethod
@@ -1594,11 +1873,37 @@ class DrivePublicShareService:
             raise NotFound("Folder not found.") from exc
         if target_uuid == root_folder.pk:
             return root_folder
-        active_folders = cls._collect_active_descendant_folders(root_folder)
-        target = active_folders.get(target_uuid)
+
+        # O(depth) upward ancestor walk — avoids loading the full subtree
+        target = (
+            Folder.objects.select_related("parent__parent__parent__parent")
+            .filter(
+                pk=target_uuid,
+                owner_id=shared_link.created_by_id,
+                is_trashed=False,
+            )
+            .first()
+        )
         if target is None:
             raise NotFound("Folder not found.")
-        return target
+
+        node: Folder | None = target
+        seen: set[UUID] = set()
+        steps = 0
+        while node is not None and steps <= MAX_FOLDER_DEPTH + 1:
+            if (
+                node.pk in seen
+                or node.is_trashed
+                or node.owner_id != shared_link.created_by_id
+            ):
+                raise NotFound("Folder not found.")
+            seen.add(node.pk)
+            if node.pk == root_folder.pk:
+                return target
+            node = node.parent
+            steps += 1
+
+        raise NotFound("Folder not found.")
 
     @staticmethod
     def get_shared_breadcrumbs(
@@ -1656,18 +1961,19 @@ class DrivePublicShareService:
         except (ValueError, TypeError) as exc:
             raise NotFound("File not found.") from exc
 
-        active_folder_ids = list(
-            cls._collect_active_descendant_folders(shared_link.shared_folder).keys()
+        file_obj = (
+            FileObject.objects.select_related("folder")
+            .filter(
+                pk=file_uuid,
+                owner_id=shared_link.created_by_id,
+                status=FileObject.Status.COMPLETED,
+                is_trashed=False,
+            )
+            .first()
         )
-        file_obj = FileObject.objects.filter(
-            pk=file_uuid,
-            owner_id=shared_link.created_by_id,
-            folder_id__in=active_folder_ids,
-            status=FileObject.Status.COMPLETED,
-            is_trashed=False,
-        ).first()
         if file_obj is None:
             raise NotFound("File not found.")
+        cls.resolve_shared_folder(shared_link, file_obj.folder_id)
         return file_obj
 
     @classmethod
@@ -1688,9 +1994,10 @@ class DrivePublicShareService:
         safe_content_type = (
             file_obj.mime_type if allow_inline else "application/octet-stream"
         )
+        expires_in = int(getattr(settings, "DRIVE_PRESIGNED_PREVIEW_EXPIRY", 180))
         url = generate_download_url(
             file_obj.object_key,
-            expires_in=300,
+            expires_in=expires_in,
             download_filename=file_obj.original_name,
             inline=allow_inline,
             response_content_type=file_obj.mime_type if allow_inline else None,
@@ -1700,7 +2007,7 @@ class DrivePublicShareService:
             "filename": file_obj.original_name,
             "mime_type": safe_content_type,
             "inline": allow_inline,
-            "expires_in": 300,
+            "expires_in": expires_in,
         }
 
     @classmethod
@@ -1714,9 +2021,10 @@ class DrivePublicShareService:
             raise PermissionDenied("Downloads are disabled for this share link.")
 
         file_obj = cls.resolve_shared_file(shared_link, file_id)
+        expires_in = int(getattr(settings, "DRIVE_PRESIGNED_SHARE_DOWNLOAD_EXPIRY", 300))
         url = generate_download_url(
             file_obj.object_key,
-            expires_in=900,
+            expires_in=expires_in,
             download_filename=file_obj.original_name,
             inline=False,
             response_content_type=None,
@@ -1726,8 +2034,21 @@ class DrivePublicShareService:
             "filename": file_obj.original_name,
             "mime_type": "application/octet-stream",
             "inline": False,
-            "expires_in": 900,
+            "expires_in": expires_in,
         }
+
+    @classmethod
+    def build_shared_folder_zip_stream(
+        cls,
+        shared_link: ShareLink,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> tuple[Iterator[bytes], str]:
+        if not shared_link.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share link.")
+
+        target_folder = cls.resolve_shared_folder(shared_link, folder_id)
+        return _prepare_folder_zip_stream(target_folder)
 
     @classmethod
     def build_shared_folder_zip(
@@ -1740,7 +2061,31 @@ class DrivePublicShareService:
             raise PermissionDenied("Downloads are disabled for this share link.")
 
         target_folder = cls.resolve_shared_folder(shared_link, folder_id)
-        return _build_folder_zip_stream(target_folder)
+        return _build_folder_zip_temp_file(target_folder)
+
+    @classmethod
+    def create_zip_export_job(
+        cls,
+        shared_link: ShareLink,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> ZipExportJob:
+        if not shared_link.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share link.")
+        target_folder = cls.resolve_shared_folder(shared_link, folder_id)
+        _validate_folder_zip_size(
+            target_folder,
+            max_bytes=int(getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)),
+        )
+        job = ZipExportJob.objects.create(
+            folder=target_folder,
+            share_link=shared_link,
+            status=ZipExportJob.Status.PENDING,
+        )
+        from drive.tasks import generate_zip_export_task
+
+        generate_zip_export_task.delay(str(job.pk))
+        return job
 
 
 # ------------------------------------------------------------------
@@ -1770,7 +2115,65 @@ def _collect_active_descendant_folders(root_folder: Folder) -> dict[UUID, Folder
     return active
 
 
-def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]:
+class _UnseekableStreamBuffer(io.RawIOBase):
+    """Lightweight streaming sink so zipfile.ZipFile can emit bytes chunk-by-chunk."""
+
+    def __init__(self):
+        self._buf = bytearray()
+        self._pos = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def write(self, b) -> int:
+        data = bytes(b)
+        self._buf.extend(data)
+        self._pos += len(data)
+        return len(data)
+
+    def drain(self) -> bytes:
+        if not self._buf:
+            return b""
+        out = bytes(self._buf)
+        self._buf.clear()
+        return out
+
+
+_SYNC_ZIP_COUNTER_KEY = "dropspace:sync_zip_active"
+
+
+def _acquire_sync_zip_slot() -> bool:
+    max_slots = max(1, int(getattr(settings, "DRIVE_MAX_CONCURRENT_SYNC_ZIPS", 4)))
+    cache.add(_SYNC_ZIP_COUNTER_KEY, 0, timeout=300)
+    try:
+        current = cache.incr(_SYNC_ZIP_COUNTER_KEY)
+    except ValueError:
+        cache.set(_SYNC_ZIP_COUNTER_KEY, 1, timeout=300)
+        return True
+    if current > max_slots:
+        try:
+            cache.decr(_SYNC_ZIP_COUNTER_KEY)
+        except ValueError:
+            pass
+        return False
+    return True
+
+
+def _release_sync_zip_slot() -> None:
+    try:
+        remaining = cache.decr(_SYNC_ZIP_COUNTER_KEY)
+        if remaining < 0:
+            cache.set(_SYNC_ZIP_COUNTER_KEY, 0, timeout=300)
+    except ValueError:
+        pass
+
+
+def _build_zip_plan(
+    target_folder: Folder,
+) -> tuple[str, list[str], list[tuple[FileObject, str]]]:
     active_folders = _collect_active_descendant_folders(target_folder)
     folder_ids = list(active_folders.keys())
 
@@ -1783,22 +2186,7 @@ def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]
         ).order_by("folder_id", "original_name")
     )
 
-    max_zip_bytes = int(
-        getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)
-    )
-    total_bytes = sum(int(f.size or 0) for f in files)
-    if total_bytes > max_zip_bytes:
-        raise ValidationError(
-            {
-                "detail": (
-                    "Folder exceeds the maximum size for ZIP download. "
-                    "Please download files individually."
-                )
-            }
-        )
-
     root_segment = _sanitize_zip_segment(target_folder.name, fallback="folder")
-
     folder_rel_paths: dict[UUID, str] = {target_folder.pk: root_segment}
     used_dir_paths: set[str] = {root_segment.lower()}
 
@@ -1824,22 +2212,140 @@ def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]
             curr_folder = active_folders.get(curr_id)
             curr_id = curr_folder.parent_id if curr_folder else None
 
+    empty_dirs = [
+        f"{rel_dir}/"
+        for fid, rel_dir in folder_rel_paths.items()
+        if fid not in non_empty_folder_ids
+    ]
+
+    used_file_paths: set[str] = set()
+    file_entries: list[tuple[FileObject, str]] = []
+    for file_obj in files:
+        dir_path = folder_rel_paths.get(file_obj.folder_id, root_segment)
+        leaf = _sanitize_zip_segment(file_obj.original_name, fallback="file")
+        arcname = _deduplicate_zip_path(
+            f"{dir_path}/{leaf}",
+            used_file_paths,
+            is_dir=False,
+        )
+        file_entries.append((file_obj, arcname))
+
+    return root_segment, empty_dirs, file_entries
+
+
+def _validate_folder_zip_size(target_folder: Folder, *, max_bytes: int) -> int:
+    active_folders = _collect_active_descendant_folders(target_folder)
+    total_bytes = int(
+        FileObject.objects.filter(
+            owner_id=target_folder.owner_id,
+            folder_id__in=list(active_folders.keys()),
+            status=FileObject.Status.COMPLETED,
+            is_trashed=False,
+        ).aggregate(total=Sum("size"))["total"]
+        or 0
+    )
+    if total_bytes > max_bytes:
+        raise ValidationError(
+            {
+                "detail": (
+                    "Folder exceeds the maximum size for ZIP download. "
+                    "Please download files individually."
+                )
+            }
+        )
+    return total_bytes
+
+
+def _prepare_folder_zip_stream(target_folder: Folder) -> tuple[Iterator[bytes], str]:
+    root_segment, empty_dirs, file_entries = _build_zip_plan(target_folder)
+    max_total = int(getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024))
+    sync_max = int(getattr(settings, "DRIVE_SYNC_ZIP_MAX_BYTES", 50 * 1024 * 1024))
+    total_bytes = sum(int(f.size or 0) for f, _ in file_entries)
+    if total_bytes > max_total:
+        raise ValidationError(
+            {
+                "detail": (
+                    "Folder exceeds the maximum size for ZIP download. "
+                    "Please download files individually."
+                )
+            }
+        )
+    if total_bytes > sync_max:
+        raise ZipTooLargeForSyncError()
+
+    if not _acquire_sync_zip_slot():
+        raise ZipBusyError()
+
+    def _generator() -> Iterator[bytes]:
+        buf = _UnseekableStreamBuffer()
+        try:
+            with zipfile.ZipFile(buf, mode="w", allowZip64=True) as zf:
+                for dir_entry in empty_dirs:
+                    zf.writestr(dir_entry, b"")
+                    chunk = buf.drain()
+                    if chunk:
+                        yield chunk
+
+                for file_obj, arcname in file_entries:
+                    ext = extract_safe_extension(file_obj.original_name).lstrip(".")
+                    compress_type = (
+                        zipfile.ZIP_STORED
+                        if ext in ALREADY_COMPRESSED_EXTENSIONS
+                        else zipfile.ZIP_DEFLATED
+                    )
+                    zinfo = zipfile.ZipInfo(filename=arcname)
+                    zinfo.compress_type = compress_type
+                    body = get_object_body(file_obj.object_key)
+                    try:
+                        with zf.open(zinfo, mode="w", force_zip64=True) as dest:
+                            while True:
+                                raw = body.read(ZIP_CHUNK_SIZE)
+                                if not raw:
+                                    break
+                                dest.write(raw)
+                                flushed = buf.drain()
+                                if flushed:
+                                    yield flushed
+                    finally:
+                        close_fn = getattr(body, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    flushed = buf.drain()
+                    if flushed:
+                        yield flushed
+
+            tail = buf.drain()
+            if tail:
+                yield tail
+        finally:
+            _release_sync_zip_slot()
+
+    return _generator(), f"{root_segment}.zip"
+
+
+def _build_folder_zip_temp_file(target_folder: Folder) -> tuple[BinaryIO, str, int]:
+    root_segment, empty_dirs, file_entries = _build_zip_plan(target_folder)
+    max_zip_bytes = int(
+        getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)
+    )
+    total_bytes = sum(int(f.size or 0) for f, _ in file_entries)
+    if total_bytes > max_zip_bytes:
+        raise ValidationError(
+            {
+                "detail": (
+                    "Folder exceeds the maximum size for ZIP download. "
+                    "Please download files individually."
+                )
+            }
+        )
+
     tmp = tempfile.TemporaryFile()
     try:
-        used_file_paths: set[str] = set()
         with zipfile.ZipFile(tmp, mode="w", allowZip64=True) as zf:
-            for fid, rel_dir in folder_rel_paths.items():
-                if fid not in non_empty_folder_ids:
-                    zf.writestr(f"{rel_dir}/", b"")
+            for dir_entry in empty_dirs:
+                zf.writestr(dir_entry, b"")
 
-            for file_obj in files:
-                dir_path = folder_rel_paths.get(file_obj.folder_id, root_segment)
-                leaf = _sanitize_zip_segment(file_obj.original_name, fallback="file")
-                arcname = _deduplicate_zip_path(
-                    f"{dir_path}/{leaf}",
-                    used_file_paths,
-                    is_dir=False,
-                )
+            for file_obj, arcname in file_entries:
                 ext = extract_safe_extension(file_obj.original_name).lstrip(".")
                 compress_type = (
                     zipfile.ZIP_STORED
@@ -1867,6 +2373,10 @@ def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]
     except Exception:
         tmp.close()
         raise
+
+
+def _build_folder_zip_stream(target_folder: Folder) -> tuple[BinaryIO, str, int]:
+    return _build_folder_zip_temp_file(target_folder)
 
 
 def _has_trashed_ancestor(folder: Folder | None, owner_id: int) -> bool:
@@ -1926,15 +2436,28 @@ class DriveUserShareService:
         if len(q) < 2:
             return User.objects.none()
 
+        # Query using Collate(Lower(...), "C") prefix matching so PostgreSQL can
+        # directly use the user_*_lower_pat_idx B-tree indexes.
+        q_lower = q.lower()
+        match_q = (
+            Q(_u_key__startswith=q_lower)
+            | Q(_fn_key__startswith=q_lower)
+            | Q(_ln_key__startswith=q_lower)
+            | Q(_em_key=q_lower)
+        )
+        if "@" in q_lower:
+            match_q |= Q(_em_key__startswith=q_lower)
+
         qs = (
             User.objects.filter(is_active=True, is_verified=True)
             .exclude(pk=user.pk)
-            .filter(
-                Q(username__icontains=q)
-                | Q(email__icontains=q)
-                | Q(first_name__icontains=q)
-                | Q(last_name__icontains=q)
+            .annotate(
+                _u_key=Collate(Lower("username"), "C"),
+                _fn_key=Collate(Lower("first_name"), "C"),
+                _ln_key=Collate(Lower("last_name"), "C"),
+                _em_key=Collate(Lower("email"), "C"),
             )
+            .filter(match_q)
             .only(
                 "id",
                 "username",
@@ -2647,9 +3170,10 @@ class DriveUserShareService:
         safe_content_type = (
             file_obj.mime_type if allow_inline else "application/octet-stream"
         )
+        expires_in = int(getattr(settings, "DRIVE_PRESIGNED_PREVIEW_EXPIRY", 180))
         url = generate_download_url(
             file_obj.object_key,
-            expires_in=300,
+            expires_in=expires_in,
             download_filename=file_obj.original_name,
             inline=allow_inline,
             response_content_type=file_obj.mime_type if allow_inline else None,
@@ -2659,7 +3183,7 @@ class DriveUserShareService:
             "filename": file_obj.original_name,
             "mime_type": safe_content_type,
             "inline": allow_inline,
-            "expires_in": 300,
+            "expires_in": expires_in,
         }
 
     @classmethod
@@ -2673,9 +3197,10 @@ class DriveUserShareService:
             raise PermissionDenied("Downloads are disabled for this share.")
 
         file_obj = cls.resolve_shared_file(share, file_id)
+        expires_in = int(getattr(settings, "DRIVE_PRESIGNED_SHARE_DOWNLOAD_EXPIRY", 300))
         url = generate_download_url(
             file_obj.object_key,
-            expires_in=900,
+            expires_in=expires_in,
             download_filename=file_obj.original_name,
             inline=False,
             response_content_type=None,
@@ -2685,8 +3210,21 @@ class DriveUserShareService:
             "filename": file_obj.original_name,
             "mime_type": "application/octet-stream",
             "inline": False,
-            "expires_in": 900,
+            "expires_in": expires_in,
         }
+
+    @classmethod
+    def build_shared_folder_zip_stream(
+        cls,
+        share: UserShare,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> tuple[Iterator[bytes], str]:
+        if not share.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share.")
+
+        target_folder, _ = cls.resolve_shared_folder(share, folder_id)
+        return _prepare_folder_zip_stream(target_folder)
 
     @classmethod
     def build_shared_folder_zip(
@@ -2699,4 +3237,30 @@ class DriveUserShareService:
             raise PermissionDenied("Downloads are disabled for this share.")
 
         target_folder, _ = cls.resolve_shared_folder(share, folder_id)
-        return _build_folder_zip_stream(target_folder)
+        return _build_folder_zip_temp_file(target_folder)
+
+    @classmethod
+    def create_zip_export_job(
+        cls,
+        user,
+        share: UserShare,
+        *,
+        folder_id: str | UUID | None = None,
+    ) -> ZipExportJob:
+        if not share.allow_download:
+            raise PermissionDenied("Downloads are disabled for this share.")
+        target_folder, _ = cls.resolve_shared_folder(share, folder_id)
+        _validate_folder_zip_size(
+            target_folder,
+            max_bytes=int(getattr(settings, "DRIVE_MAX_ZIP_DOWNLOAD_BYTES", 500 * 1024 * 1024)),
+        )
+        job = ZipExportJob.objects.create(
+            folder=target_folder,
+            requested_by=user,
+            user_share=share,
+            status=ZipExportJob.Status.PENDING,
+        )
+        from drive.tasks import generate_zip_export_task
+
+        generate_zip_export_task.delay(str(job.pk))
+        return job

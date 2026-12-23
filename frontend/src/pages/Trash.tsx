@@ -42,24 +42,35 @@ const Trash = () => {
   const [loading, setLoading] = useState(true);
   const [confirmTarget, setConfirmTarget] = useState<DeleteConfirmTarget>(null);
 
-  const loadTrash = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getTrashItems();
-      setFolders(res.folders);
-      setFiles(res.files);
-      setFoldersCursor(res.pagination.folders.next_cursor);
-      setFoldersHasMore(res.pagination.folders.has_more);
-      setFilesCursor(res.pagination.files.next_cursor);
-      setFilesHasMore(res.pagination.files.has_more);
-      setRetentionDays(res.retention_days);
-      setStorage(res.storage);
-    } catch {
-      showError("Failed to load Trash.");
-    } finally {
-      setLoading(false);
-    }
-  }, [setStorage, showError]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const loadTrash = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getTrashItems()
+      .then((res) => {
+        if (!active) return;
+        setFolders(res.folders);
+        setFiles(res.files);
+        setFoldersCursor(res.pagination.folders.next_cursor);
+        setFoldersHasMore(res.pagination.folders.has_more);
+        setFilesCursor(res.pagination.files.next_cursor);
+        setFilesHasMore(res.pagination.files.has_more);
+        setRetentionDays(res.retention_days);
+        setStorage(res.storage);
+      })
+      .catch(() => {
+        if (active) showError("Failed to load Trash.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [setStorage, showError, driveVersion, refreshTick]);
 
   const handleLoadMoreFolders = useCallback(async () => {
     if (!foldersCursor || loadingMoreFolders) return;
@@ -96,10 +107,6 @@ const Trash = () => {
       setLoadingMoreFiles(false);
     }
   }, [filesCursor, loadingMoreFiles, showError]);
-
-  useEffect(() => {
-    void loadTrash();
-  }, [loadTrash, driveVersion]);
 
   const handleRestoreFolder = async (folder: DriveFolder) => {
     try {

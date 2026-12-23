@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Sequence
 from uuid import UUID
 
+from django.core import signing
 from django.db.models import F, Q, QuerySet
 from rest_framework.exceptions import ValidationError
+
+CURSOR_SALT = "dropspace-cursor-v1"
+MAX_CURSOR_LENGTH = 2048
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,16 @@ USER_SEARCH_SPEC: tuple[CursorField, ...] = (
     CursorField("username", desc=False),
     CursorField("id", desc=False),
 )
+
+
+def compute_filter_context_hash(filters: dict[str, Any]) -> str:
+    """Return a short deterministic fingerprint of active query filters."""
+    canonical = json.dumps(
+        {k: str(v or "") for k, v in sorted(filters.items())},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()[:16]
 
 
 def parse_page_size(
@@ -145,16 +160,25 @@ def _deserialize_cursor_value(entry: Any) -> Any:
     raise ValueError(f"Unknown cursor tag: {tag!r}")
 
 
-def encode_cursor(instance: Any, spec: Sequence[CursorField]) -> str:
-    payload = {
+def encode_cursor(
+    instance: Any,
+    spec: Sequence[CursorField],
+    *,
+    context_key: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
         "k": [_serialize_cursor_value(getattr(instance, cf.field)) for cf in spec],
         "s": [
             f"{cf.field}:{'d' if cf.desc else 'a'}{'n' if cf.nulls_last else ''}"
             for cf in spec
         ],
     }
+    if context_key is not None:
+        payload["c"] = context_key
+
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return signing.Signer(salt=CURSOR_SALT).sign(encoded)
 
 
 def decode_cursor(
@@ -162,15 +186,28 @@ def decode_cursor(
     spec: Sequence[CursorField],
     *,
     param_name: str = "cursor",
+    context_key: str | None = None,
 ) -> tuple[Any, ...]:
     if not raw_cursor or not isinstance(raw_cursor, str):
         raise ValidationError({param_name: "Invalid pagination cursor."})
+    if len(raw_cursor) > MAX_CURSOR_LENGTH:
+        raise ValidationError({param_name: "Invalid pagination cursor."})
 
-    padded = raw_cursor + "=" * (-len(raw_cursor) % 4)
+    try:
+        unsigned = signing.Signer(salt=CURSOR_SALT).unsign(raw_cursor)
+    except signing.BadSignature as exc:
+        raise ValidationError({param_name: "Invalid pagination cursor."}) from exc
+
+    padded = unsigned + "=" * (-len(unsigned) % 4)
     try:
         decoded_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
         payload = json.loads(decoded_bytes.decode("utf-8"))
-    except (UnicodeEncodeError, UnicodeDecodeError, binascii.Error, json.JSONDecodeError) as exc:
+    except (
+        UnicodeEncodeError,
+        UnicodeDecodeError,
+        binascii.Error,
+        json.JSONDecodeError,
+    ) as exc:
         raise ValidationError({param_name: "Invalid pagination cursor."}) from exc
 
     if not isinstance(payload, dict):
@@ -189,6 +226,11 @@ def decode_cursor(
         or len(raw_values) != len(spec)
     ):
         raise ValidationError({param_name: "Invalid pagination cursor."})
+
+    if context_key is not None and payload.get("c") != context_key:
+        raise ValidationError(
+            {param_name: "Pagination cursor does not match the active filters."}
+        )
 
     try:
         return tuple(_deserialize_cursor_value(item) for item in raw_values)
@@ -222,7 +264,6 @@ def _build_keyset_filter(
     for cf, val in zip(spec, values):
         if cf.nulls_last:
             if val is None:
-                # Only rows where this column is also NULL can follow; continue to tie-breakers
                 eq_prefix &= Q(**{f"{cf.field}__isnull": True})
                 continue
             cmp_lookup = f"{cf.field}__lt" if cf.desc else f"{cf.field}__gt"
@@ -231,7 +272,6 @@ def _build_keyset_filter(
             eq_prefix &= Q(**{cf.field: val})
         else:
             if val is None:
-                # Defensive handling if a non-nulls_last field ever yields NULL
                 eq_prefix &= Q(**{f"{cf.field}__isnull": True})
                 continue
             cmp_lookup = f"{cf.field}__lt" if cf.desc else f"{cf.field}__gt"
@@ -249,18 +289,28 @@ def paginate_queryset_cursor(
     cursor: str | None,
     page_size: int,
     cursor_param: str = "cursor",
+    context_key: str | None = None,
 ) -> CursorPage:
     ordered_qs = qs.order_by(*_build_order_by(spec))
 
     if cursor:
-        cursor_values = decode_cursor(cursor, spec, param_name=cursor_param)
+        cursor_values = decode_cursor(
+            cursor,
+            spec,
+            param_name=cursor_param,
+            context_key=context_key,
+        )
         keyset_q = _build_keyset_filter(spec, cursor_values)
         ordered_qs = ordered_qs.filter(keyset_q)
 
     rows = list(ordered_qs[: page_size + 1])
     has_more = len(rows) > page_size
     items = rows[:page_size]
-    next_cursor = encode_cursor(items[-1], spec) if (has_more and items) else None
+    next_cursor = (
+        encode_cursor(items[-1], spec, context_key=context_key)
+        if (has_more and items)
+        else None
+    )
 
     return CursorPage(
         items=items,

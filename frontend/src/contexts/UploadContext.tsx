@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import {
   createContext,
   useCallback,
@@ -14,7 +15,10 @@ import {
   executeResumableUpload,
 } from "../../services/uploadManager";
 import type { StorageUsage, UploadTask } from "../../types/Drive";
+import { useAuth } from "./AuthContext";
 import { useToast } from "./ToastContext";
+
+const MAX_CONCURRENT_FILE_UPLOADS = 3;
 
 interface UploadContextValue {
   tasks: UploadTask[];
@@ -52,6 +56,7 @@ function extractErrorMessage(err: unknown): string {
 }
 
 export const UploadProvider = ({ children }: { children: ReactNode }) => {
+  const { user } = useAuth();
   const { success, error: showError } = useToast();
   const [tasks, setTasks] = useState<UploadTask[]>([]);
   const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
@@ -60,24 +65,40 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
 
   const controllersRef = useRef<Map<string, AbortController>>(new Map());
   const tasksRef = useRef<UploadTask[]>(tasks);
-  tasksRef.current = tasks;
+  const startNextRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
 
   const bumpDriveVersion = useCallback(() => {
     setDriveVersion((v) => v + 1);
   }, []);
 
   const refreshStorage = useCallback(async () => {
+    if (!user?.is_verified) return;
     try {
       const quota = await getStorageQuota();
       setStorage(quota);
     } catch {
       // Ignore if unverified or logged out
     }
-  }, []);
+  }, [user?.is_verified]);
 
   useEffect(() => {
-    void refreshStorage();
-  }, [refreshStorage]);
+    if (!user?.is_verified) return;
+    let active = true;
+    getStorageQuota()
+      .then((quota) => {
+        if (active) setStorage(quota);
+      })
+      .catch(() => {
+        // Ignore if unverified or logged out
+      });
+    return () => {
+      active = false;
+    };
+  }, [user?.is_verified]);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -90,7 +111,6 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
     };
   }, []);
 
-  // Warn before accidental tab close while uploads are in flight
   useEffect(() => {
     const hasActive = tasks.some(
       (t) =>
@@ -111,6 +131,7 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
 
   const startSingleTask = useCallback(
     (task: UploadTask) => {
+      if (controllersRef.current.has(task.id)) return;
       const controller = new AbortController();
       controllersRef.current.set(task.id, controller);
 
@@ -207,11 +228,30 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
           showError(`Failed to upload "${task.filename}": ${msg}`);
         } finally {
           controllersRef.current.delete(task.id);
+          startNextRef.current();
         }
       })();
     },
     [bumpDriveVersion, refreshStorage, showError, success],
   );
+
+  const startNextQueued = useCallback(() => {
+    const activeCount = controllersRef.current.size;
+    if (activeCount >= MAX_CONCURRENT_FILE_UPLOADS) return;
+
+    const slots = MAX_CONCURRENT_FILE_UPLOADS - activeCount;
+    const queued = tasksRef.current
+      .filter((t) => t.status === "queued" && !controllersRef.current.has(t.id))
+      .slice(0, slots);
+
+    for (const nextTask of queued) {
+      startSingleTask(nextTask);
+    }
+  }, [startSingleTask]);
+
+  useEffect(() => {
+    startNextRef.current = startNextQueued;
+  }, [startNextQueued]);
 
   const enqueueUploads = useCallback(
     (
@@ -238,13 +278,13 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
         completedPartsCount: 0,
       }));
 
-      setTasks((prev) => [...created, ...prev]);
-      for (const task of created) {
-        startSingleTask(task);
-      }
+      const nextList = [...created, ...tasksRef.current];
+      tasksRef.current = nextList;
+      setTasks(nextList);
+      startNextQueued();
       return created.map((t) => t.id);
     },
-    [startSingleTask],
+    [startNextQueued],
   );
 
   const cancelUpload = useCallback(
@@ -272,7 +312,15 @@ export const UploadProvider = ({ children }: { children: ReactNode }) => {
     (taskId: string) => {
       const target = tasksRef.current.find((t) => t.id === taskId);
       if (!target) return;
-      startSingleTask(target);
+      if (controllersRef.current.size < MAX_CONCURRENT_FILE_UPLOADS) {
+        startSingleTask(target);
+      } else {
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === taskId ? { ...t, status: "queued", error: undefined } : t,
+          ),
+        );
+      }
     },
     [startSingleTask],
   );

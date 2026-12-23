@@ -21,22 +21,33 @@ const Starred = () => {
   const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  const loadStarred = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getStarredItems();
-      setFolders(res.folders);
-      setFiles(res.files);
-      setFoldersCursor(res.pagination.folders.next_cursor);
-      setFoldersHasMore(res.pagination.folders.has_more);
-      setFilesCursor(res.pagination.files.next_cursor);
-      setFilesHasMore(res.pagination.files.has_more);
-    } catch {
-      showError("Failed to load Starred items.");
-    } finally {
-      setLoading(false);
-    }
-  }, [showError]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const loadStarred = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    getStarredItems()
+      .then((res) => {
+        if (!active) return;
+        setFolders(res.folders);
+        setFiles(res.files);
+        setFoldersCursor(res.pagination.folders.next_cursor);
+        setFoldersHasMore(res.pagination.folders.has_more);
+        setFilesCursor(res.pagination.files.next_cursor);
+        setFilesHasMore(res.pagination.files.has_more);
+      })
+      .catch(() => {
+        if (active) showError("Failed to load Starred items.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showError, driveVersion, refreshTick]);
 
   const handleLoadMoreFolders = useCallback(async () => {
     if (!foldersCursor || loadingMoreFolders) return;
@@ -74,11 +85,7 @@ const Starred = () => {
     }
   }, [filesCursor, loadingMoreFiles, showError]);
 
-  useEffect(() => {
-    void loadStarred();
-  }, [loadStarred, driveVersion]);
-
-  const actions = useDriveItemActions(() => void loadStarred());
+  const actions = useDriveItemActions(() => loadStarred());
 
   return (
     <div className="flex-1 overflow-y-auto p-4 pb-24 sm:p-6 sm:pb-10">

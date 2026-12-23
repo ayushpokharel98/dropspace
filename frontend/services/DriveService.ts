@@ -399,6 +399,17 @@ export async function getPublicShareFileDownloadUrl(
   );
 }
 
+export interface ZipExportJobResponse {
+  job_id: string;
+  status: "pending" | "processing" | "ready" | "failed" | "expired";
+  filename: string | null;
+  size: number;
+  expires_at: string | null;
+  error: string | null;
+  download_url: string | null;
+  expires_in?: number;
+}
+
 export async function downloadPublicShareFolderZip(
   token: string,
   options?: { folderId?: string; unlockToken?: string | null },
@@ -409,6 +420,33 @@ export async function downloadPublicShareFolderZip(
       params: options?.folderId ? { folder_id: options.folderId } : undefined,
       headers: buildUnlockHeaders(options?.unlockToken),
       responseType: "blob",
+    },
+  );
+}
+
+export async function startPublicShareZipExport(
+  token: string,
+  options?: { folderId?: string; unlockToken?: string | null },
+): Promise<ZipExportJobResponse> {
+  return publicApiFetch<ZipExportJobResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/download/zip/`,
+    {
+      method: "POST",
+      data: options?.folderId ? { folder_id: options.folderId } : {},
+      headers: buildUnlockHeaders(options?.unlockToken),
+    },
+  );
+}
+
+export async function getPublicShareZipExportStatus(
+  token: string,
+  jobId: string,
+  options?: { unlockToken?: string | null },
+): Promise<ZipExportJobResponse> {
+  return publicApiFetch<ZipExportJobResponse>(
+    `/drive/share/public/${encodeURIComponent(token)}/download/zip/${encodeURIComponent(jobId)}/`,
+    {
+      headers: buildUnlockHeaders(options?.unlockToken),
     },
   );
 }
@@ -621,5 +659,27 @@ export async function downloadSharedWithMeFolderZip(
       params: options?.folderId ? { folder_id: options.folderId } : undefined,
       responseType: "blob",
     },
+  );
+}
+
+export async function startSharedWithMeZipExport(
+  shareId: string,
+  options?: { folderId?: string },
+): Promise<ZipExportJobResponse> {
+  return apiFetch<ZipExportJobResponse>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/download/zip/`,
+    {
+      method: "POST",
+      data: options?.folderId ? { folder_id: options.folderId } : {},
+    },
+  );
+}
+
+export async function getSharedWithMeZipExportStatus(
+  shareId: string,
+  jobId: string,
+): Promise<ZipExportJobResponse> {
+  return apiFetch<ZipExportJobResponse>(
+    `/drive/share/users/${encodeURIComponent(shareId)}/download/zip/${encodeURIComponent(jobId)}/`,
   );
 }

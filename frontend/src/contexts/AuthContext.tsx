@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import {
   createContext,
   useContext,
@@ -10,7 +11,10 @@ import type {
   LoginFormValues,
   UserDetail,
 } from "../../types/Auth";
-import { refreshAccessToken } from "../../services/api";
+import {
+  refreshAccessToken,
+  subscribeToSessionExpired,
+} from "../../services/api";
 import {
   getCurrentUser,
   loginUser,
@@ -26,27 +30,46 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
+    let active = true;
     async function restoreSession() {
       try {
         const token = await refreshAccessToken();
+        if (!active) return;
         setUser(token ? await getCurrentUser() : null);
       } catch {
-        setUser(null);
+        if (active) setUser(null);
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     }
     void restoreSession();
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
+    return subscribeToSessionExpired(() => {
+      setUser(null);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
     const channel = new BroadcastChannel("dropspace-auth");
     channel.onmessage = async (event) => {
-      if (event.data?.type !== "EMAIL_VERIFIED") return;
+      const msgType = event.data?.type;
+      if (msgType === "LOGOUT") {
+        setUser(null);
+        return;
+      }
+      if (msgType !== "EMAIL_VERIFIED" && msgType !== "EMAIL_CHANGED") return;
       try {
-        await refreshAccessToken();
-        const updatedUser = await getCurrentUser();
-        setUser(updatedUser);
+        const token = await refreshAccessToken();
+        if (token) {
+          const updatedUser = await getCurrentUser();
+          setUser(updatedUser);
+        }
       } catch (error) {
         console.error("Failed to synchronize user: ", error);
       }
@@ -61,11 +84,17 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     await loginUser(credentials);
     setUser(await getCurrentUser());
   };
+
   const logout = async () => {
     try {
       await logoutUser();
     } finally {
       setUser(null);
+      if (typeof BroadcastChannel !== "undefined") {
+        const channel = new BroadcastChannel("dropspace-auth");
+        channel.postMessage({ type: "LOGOUT" });
+        channel.close();
+      }
     }
   };
 

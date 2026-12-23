@@ -10,6 +10,7 @@ import ForgotPassword from "./pages/ForgotPassword";
 import ResetPassword from "./pages/ResetPassword";
 import MainLayout from "./components/Layouts/MainLayout";
 import { VerifyEmail } from "./pages/VerifyEmail";
+import { ConfirmEmailChange } from "./pages/ConfirmEmailChange";
 import MyFiles from "./pages/MyFiles";
 import SharedWithMe from "./pages/SharedWithMe";
 import SharedWithMeDetail from "./pages/SharedWithMeDetail";
@@ -19,6 +20,7 @@ import Recents from "./pages/Recents";
 import Starred from "./pages/Starred";
 import Trash from "./pages/Trash";
 import PublicSharedItem from "./pages/PublicSharedItem";
+
 const router = createBrowserRouter([
   {
     Component: ProtectedLayout,
@@ -26,62 +28,25 @@ const router = createBrowserRouter([
       {
         Component: MainLayout,
         children: [
-          {
-            path: "/",
-            Component: Home,
-          },
-          {
-            path: "/myfiles",
-            Component: MyFiles,
-          },
-          {
-            path: "/myfiles/folders/:folderId",
-            Component: MyFiles,
-          },
-          {
-            path: "/sharedwithme",
-            Component: SharedWithMe,
-          },
-          {
-            path: "/sharedwithme/:shareId",
-            Component: SharedWithMeDetail,
-          },
-          {
-            path: "/shared-by-me",
-            Component: SharedByMe,
-          },
-          {
-            path: "/shared-links",
-            Component: SharedLinks,
-          },
-          {
-            path: "/recent",
-            Component: Recents,
-          },
-          {
-            path: "/starred",
-            Component: Starred,
-          },
-          {
-            path: "/trash",
-            Component: Trash,
-          },
+          { path: "/", Component: Home },
+          { path: "/myfiles", Component: MyFiles },
+          { path: "/myfiles/folders/:folderId", Component: MyFiles },
+          { path: "/sharedwithme", Component: SharedWithMe },
+          { path: "/sharedwithme/:shareId", Component: SharedWithMeDetail },
+          { path: "/shared-by-me", Component: SharedByMe },
+          { path: "/shared-links", Component: SharedLinks },
+          { path: "/recent", Component: Recents },
+          { path: "/starred", Component: Starred },
+          { path: "/trash", Component: Trash },
         ],
       },
-      {
-        path: "/profile",
-        Component: Profile,
-      },
-      {
-        path: "/verify-email",
-        Component: VerifyEmail,
-      }
+      { path: "/profile", Component: Profile },
     ],
   },
-  {
-    path: "/shared/:token",
-    Component: PublicSharedItem,
-  },
+  // Public routes accessible whether signed in or signed out
+  { path: "/verify-email", Component: VerifyEmail },
+  { path: "/confirm-email-change", Component: ConfirmEmailChange },
+  { path: "/shared/:token", Component: PublicSharedItem },
   {
     Component: GuestLayout,
     children: [

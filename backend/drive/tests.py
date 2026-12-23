@@ -207,7 +207,7 @@ class DriveSystemTests(TestCase):
         mock_complete_mp.assert_called_once()
         self.assertEqual(done_res.data["file"]["size"], size)
 
-    @patch("drive.tasks.dispatch_storage_cleanup")
+    @patch("drive.tasks.dispatch_pending_cleanups")
     @patch("drive.services.generate_download_url", return_value="https://s3.local/dl")
     def test_trash_restore_permanent_delete_and_safe_download(
         self, mock_dl_url, mock_cleanup
@@ -259,6 +259,13 @@ class DriveSystemTests(TestCase):
             empty_res = self.client.delete("/api/drive/trash/")
         self.assertEqual(empty_res.status_code, status.HTTP_200_OK)
         self.assertEqual(empty_res.data["purged_files"], 1)
+        from drive.models import PendingStorageCleanup
+        self.assertTrue(
+            PendingStorageCleanup.objects.filter(
+                object_key=svg_file.object_key,
+                status=PendingStorageCleanup.Status.PENDING,
+            ).exists()
+        )
         mock_cleanup.assert_called_once()
 
     def _create_sample_file(self, owner=None, name="report.pdf"):
@@ -2189,3 +2196,418 @@ class UserToUserSharingConcurrencyTests(TransactionTestCase):
             ).count(),
             1,
         )
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    DRIVE_USER_QUOTA_BYTES=20 * 1024 * 1024,  # 20 MiB
+    DRIVE_MULTIPART_THRESHOLD_BYTES=10 * 1024 * 1024,
+    DRIVE_DEFAULT_PART_SIZE_BYTES=5 * 1024 * 1024,
+    SHARE_LINK_ENCRYPTION_KEY=TEST_FERNET_KEY,
+)
+class DriveSecurityAndReliabilityRegressionTests(TestCase):
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.alice = User.objects.create_user(
+            username="reg_alice",
+            email="reg_alice@example.com",
+            first_name="Alice",
+            last_name="Reg",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        self.bob = User.objects.create_user(
+            username="reg_bob",
+            email="reg_bob@example.com",
+            first_name="Bob",
+            last_name="Reg",
+            password="StrongPassword123!",
+            is_verified=True,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.alice)
+        self.root = Folder.objects.create(
+            owner=self.alice, name="My Drive", is_root=True
+        )
+
+    def _make_file(self, folder=None, name="doc.txt", size=1024, status_val=None):
+        return FileObject.objects.create(
+            owner=self.alice,
+            folder=folder or self.root,
+            original_name=name,
+            object_key=f"users/{self.alice.pk}/files/{name}-{FileObject.objects.count()}",
+            mime_type="text/plain",
+            size=size,
+            status=status_val or FileObject.Status.COMPLETED,
+        )
+
+    def test_public_share_rejects_root_folder_and_trashed_ancestor(self):
+        # Root My Drive cannot be publicly shared
+        root_res = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(self.root.id)},
+            format="json",
+        )
+        self.assertEqual(root_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Trashed ancestor blocks creating public share on child
+        parent = Folder.objects.create(
+            owner=self.alice, parent=self.root, name="Old", is_trashed=True, trashed_at=timezone.now()
+        )
+        child = Folder.objects.create(
+            owner=self.alice, parent=parent, name="Inner", is_trashed=False
+        )
+        child_res = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(child.id)},
+            format="json",
+        )
+        self.assertEqual(child_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_public_share_password_change_invalidates_old_unlock_token_and_ignores_query_param(self):
+        f = self._make_file(name="secret.txt")
+        create_res = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(f.id), "password": "OldPassword!1"},
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        token = create_res.data["token"]
+        link_id = create_res.data["link"]["id"]
+
+        anon = APIClient()
+        verify_res = anon.post(
+            f"/api/drive/share/public/{token}/verify/",
+            {"password": "OldPassword!1"},
+            format="json",
+        )
+        self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+        unlock_token = verify_res.data["unlock_token"]
+
+        # Header works
+        ok_hdr = anon.get(
+            f"/api/drive/share/public/{token}/",
+            HTTP_X_SHARE_UNLOCK_TOKEN=unlock_token,
+        )
+        self.assertTrue(ok_hdr.data["unlocked"])
+
+        # Query string unlock_token is ignored
+        qs_ignored = anon.get(
+            f"/api/drive/share/public/{token}/?unlock_token={unlock_token}"
+        )
+        self.assertFalse(qs_ignored.data["unlocked"])
+
+        # Change link password -> old unlock token MUST be immediately invalid
+        upd = self.client.patch(
+            f"/api/drive/share/links/{link_id}/",
+            {"password": "NewPassword!2"},
+            format="json",
+        )
+        self.assertEqual(upd.status_code, status.HTTP_200_OK)
+
+        after_pw_change = anon.get(
+            f"/api/drive/share/public/{token}/",
+            HTTP_X_SHARE_UNLOCK_TOKEN=unlock_token,
+        )
+        self.assertFalse(after_pw_change.data["unlocked"])
+
+    def test_public_share_verify_bruteforce_throttling(self):
+        from django.core.cache import cache
+        from drive.throttles import PublicShareVerifyTokenThrottle
+
+        f = self._make_file(name="brute.txt")
+        token = self.client.post(
+            "/api/drive/share/public/",
+            {"file_id": str(f.id), "password": "CorrectPassword!"},
+            format="json",
+        ).data["token"]
+
+        anon = APIClient()
+        cache.clear()
+        with patch.dict(
+            PublicShareVerifyTokenThrottle.THROTTLE_RATES,
+            {"public_share_verify_token": "2/min"},
+        ):
+            r1 = anon.post(
+                f"/api/drive/share/public/{token}/verify/",
+                {"password": "wrong1"},
+                format="json",
+            )
+            r2 = anon.post(
+                f"/api/drive/share/public/{token}/verify/",
+                {"password": "wrong2"},
+                format="json",
+            )
+            r3 = anon.post(
+                f"/api/drive/share/public/{token}/verify/",
+                {"password": "wrong3"},
+                format="json",
+            )
+            self.assertEqual(r1.status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(r2.status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(r3.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    @patch("drive.tasks.dispatch_pending_cleanups")
+    @patch("drive.services.ensure_bucket_ready")
+    @patch("drive.services.generate_upload_url", return_value="https://s3.local/put")
+    @patch("drive.services.get_object_metadata", return_value={"ContentLength": 15 * 1024 * 1024})
+    def test_complete_upload_quota_exceeded_persists_aborted_and_cleanup_outbox(
+        self, _mock_head, mock_put_url, _mock_bucket, mock_dispatch
+    ):
+        """Regression test: quota rejection must NOT roll back ABORTED status or cleanup outbox."""
+        from drive.models import PendingStorageCleanup
+        from drive.services import get_storage_usage
+
+        # Already using 10 MiB
+        self._make_file(name="existing.bin", size=10 * 1024 * 1024)
+
+        # Initiate 8 MiB upload (fits under 20 MiB quota)
+        init_res = self.client.post(
+            "/api/drive/uploads/initiate/",
+            {
+                "folder_id": "root",
+                "filename": "sneaky.bin",
+                "size": 8 * 1024 * 1024,
+                "mime_type": "application/octet-stream",
+            },
+            format="json",
+        )
+        self.assertEqual(init_res.status_code, status.HTTP_201_CREATED)
+        mock_put_url.assert_called_once()
+        self.assertEqual(
+            mock_put_url.call_args.kwargs.get("content_length"),
+            8 * 1024 * 1024,
+        )
+
+        # available_bytes MUST subtract pending_bytes (20 - 10 - 8 = 2 MiB)
+        usage = get_storage_usage(self.alice)
+        self.assertEqual(usage["available_bytes"], 2 * 1024 * 1024)
+
+        file_id = init_res.data["file_id"]
+        # Actual uploaded object in storage is 15 MiB -> exceeds 20 MiB quota
+        with self.captureOnCommitCallbacks(execute=True):
+            comp = self.client.post(
+                f"/api/drive/uploads/{file_id}/complete/", {}, format="json"
+            )
+        self.assertEqual(comp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Status ABORTED and PendingStorageCleanup MUST persist (not rolled back!)
+        fobj = FileObject.objects.get(pk=file_id)
+        self.assertEqual(fobj.status, FileObject.Status.ABORTED)
+        self.assertTrue(
+            PendingStorageCleanup.objects.filter(
+                object_key=fobj.object_key,
+                action=PendingStorageCleanup.Action.DELETE_OBJECT,
+                status=PendingStorageCleanup.Status.PENDING,
+            ).exists()
+        )
+        mock_dispatch.assert_called_once()
+
+    @patch("drive.services.ensure_bucket_ready")
+    @patch("drive.services.create_multipart_upload", return_value="mp-val-1")
+    @patch(
+        "drive.services.list_uploaded_parts",
+        return_value=[
+            {"PartNumber": 1, "ETag": '"etag1"', "Size": 5 * 1024 * 1024},
+            {"PartNumber": 2, "ETag": '"etag2"', "Size": 5 * 1024 * 1024},
+            {"PartNumber": 3, "ETag": '"etag3"', "Size": 2 * 1024 * 1024},
+        ],
+    )
+    def test_multipart_validation_and_finalizing_conflict(
+        self, _mock_list, _mock_create, _mock_bucket
+    ):
+        init_res = self.client.post(
+            "/api/drive/uploads/initiate/",
+            {
+                "folder_id": "root",
+                "filename": "video.mp4",
+                "size": 12 * 1024 * 1024,
+                "mime_type": "video/mp4",
+            },
+            format="json",
+        )
+        file_id = init_res.data["file_id"]
+
+        # Duplicate part numbers rejected
+        dup_res = self.client.post(
+            f"/api/drive/uploads/{file_id}/complete/",
+            {
+                "parts": [
+                    {"PartNumber": 1, "ETag": '"etag1"'},
+                    {"PartNumber": 1, "ETag": '"etag1"'},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(dup_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Mismatched ETag rejected
+        bad_etag = self.client.post(
+            f"/api/drive/uploads/{file_id}/complete/",
+            {
+                "parts": [
+                    {"PartNumber": 1, "ETag": '"wrong"'},
+                    {"PartNumber": 2, "ETag": '"etag2"'},
+                    {"PartNumber": 3, "ETag": '"etag3"'},
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(bad_etag.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Status reverted to UPLOADING after recoverable failure
+        self.assertEqual(
+            FileObject.objects.get(pk=file_id).status, FileObject.Status.UPLOADING
+        )
+
+        # FINALIZING guard returns 409 Conflict on concurrent complete/abort
+        FileObject.objects.filter(pk=file_id).update(status=FileObject.Status.FINALIZING)
+        c_res = self.client.post(
+            f"/api/drive/uploads/{file_id}/complete/", {}, format="json"
+        )
+        a_res = self.client.post(f"/api/drive/uploads/{file_id}/abort/")
+        self.assertEqual(c_res.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(a_res.status_code, status.HTTP_409_CONFLICT)
+
+    def test_durable_cleanup_retry_backoff_and_success(self):
+        from drive.models import PendingStorageCleanup
+        from drive.tasks import process_pending_storage_cleanups_task
+        from api.storage import StorageError
+
+        rec = PendingStorageCleanup.objects.create(
+            object_key="users/1/files/orphan.bin",
+            action=PendingStorageCleanup.Action.DELETE_OBJECT,
+            status=PendingStorageCleanup.Status.PENDING,
+        )
+
+        with patch("drive.tasks.delete_object", side_effect=StorageError("timeout")):
+            done = process_pending_storage_cleanups_task.run(batch_size=10)
+        self.assertEqual(done, 0)
+        rec.refresh_from_db()
+        self.assertEqual(rec.status, PendingStorageCleanup.Status.PENDING)
+        self.assertEqual(rec.attempts, 1)
+        self.assertTrue(rec.next_retry_at > timezone.now())
+
+        # Make due and succeed on retry
+        PendingStorageCleanup.objects.filter(pk=rec.pk).update(
+            next_retry_at=timezone.now()
+        )
+        with patch("drive.tasks.delete_object", return_value=None):
+            done2 = process_pending_storage_cleanups_task.run(batch_size=10)
+        self.assertEqual(done2, 1)
+        rec.refresh_from_db()
+        self.assertEqual(rec.status, PendingStorageCleanup.Status.COMPLETED)
+
+    def test_cursor_tampering_oversized_and_filter_mismatch_rejected(self):
+        for i in range(4):
+            self._make_file(name=f"searchfile-{i}.txt")
+
+        r1 = self.client.get("/api/drive/search/?q=searchfile&page_size=2")
+        self.assertEqual(r1.status_code, status.HTTP_200_OK)
+        cursor = r1.data["pagination"]["files"]["next_cursor"]
+        self.assertTrue(cursor)
+
+        # Tampered cursor -> 400
+        tampered = self.client.get(
+            f"/api/drive/search/?q=searchfile&files_cursor={cursor}TAMPER"
+        )
+        self.assertEqual(tampered.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Oversized cursor -> 400
+        huge = "a" * 2500
+        oversized = self.client.get(
+            f"/api/drive/search/?q=searchfile&files_cursor={huge}"
+        )
+        self.assertEqual(oversized.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Filter changed while reusing cursor -> 400
+        changed = self.client.get(
+            f"/api/drive/search/?q=otherquery&files_cursor={cursor}"
+        )
+        self.assertEqual(changed.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Recents endpoint supports cursor pagination
+        rec = self.client.get("/api/drive/recent/?page_size=2")
+        self.assertEqual(rec.status_code, status.HTTP_200_OK)
+        self.assertIn("pagination", rec.data)
+        self.assertTrue(rec.data["pagination"]["has_more"])
+
+    def test_user_search_masks_email_unless_exact_query(self):
+        res_prefix = self.client.get("/api/drive/share/users/search/?q=reg_b")
+        self.assertEqual(res_prefix.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_prefix.data["users"]), 1)
+        self.assertIn("***@", res_prefix.data["users"][0]["email"])
+
+        res_exact = self.client.get(
+            "/api/drive/share/users/search/?q=reg_bob@example.com"
+        )
+        self.assertEqual(res_exact.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_exact.data["users"]), 1)
+        self.assertEqual(res_exact.data["users"][0]["email"], "reg_bob@example.com")
+
+    @patch("drive.tasks.generate_zip_export_task.delay")
+    @patch("drive.views.generate_download_url", return_value="https://s3.local/zip")
+    @patch("drive.tasks.upload_fileobj", return_value={"key": "tmp/zips/z.zip"})
+    @patch("drive.tasks.ensure_bucket_ready")
+    @patch("drive.services.get_object_body", side_effect=lambda _k: io.BytesIO(b"hello"))
+    def test_async_zip_export_and_sync_zip_guards(
+        self, _mock_body, _mock_bucket, _mock_upload, _mock_dl, mock_delay
+    ):
+        from drive.tasks import generate_zip_export_task
+
+        sub = Folder.objects.create(owner=self.alice, parent=self.root, name="Bundle")
+        self._make_file(folder=sub, name="a.txt", size=5)
+        token = self.client.post(
+            "/api/drive/share/public/",
+            {"folder_id": str(sub.id)},
+            format="json",
+        ).data["token"]
+
+        anon = APIClient()
+
+        # Sync ZIP returns 413 when folder exceeds DRIVE_SYNC_ZIP_MAX_BYTES
+        with override_settings(DRIVE_SYNC_ZIP_MAX_BYTES=2):
+            too_big = anon.get(f"/api/drive/share/public/{token}/download/")
+            self.assertEqual(too_big.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+
+        # Async ZIP create returns 202 and executes task to READY
+        create_job = anon.post(f"/api/drive/share/public/{token}/download/zip/")
+        self.assertEqual(create_job.status_code, status.HTTP_202_ACCEPTED)
+        job_id = create_job.data["job_id"]
+        mock_delay.assert_called_once_with(job_id)
+
+        result = generate_zip_export_task.run(job_id)
+        self.assertEqual(result, "ready")
+
+        poll = anon.get(f"/api/drive/share/public/{token}/download/zip/{job_id}/")
+        self.assertEqual(poll.status_code, status.HTTP_200_OK)
+        self.assertEqual(poll.data["status"], "ready")
+        self.assertEqual(poll.data["download_url"], "https://s3.local/zip")
+
+    def test_rotate_share_link_keys_command(self):
+        from django.core.management import call_command
+
+        old_key = Fernet.generate_key().decode("utf-8")
+        new_key = Fernet.generate_key().decode("utf-8")
+        f = self._make_file(name="rot.txt")
+
+        with override_settings(SHARE_LINK_ENCRYPTION_KEY=old_key):
+            create_res = self.client.post(
+                "/api/drive/share/public/",
+                {"file_id": str(f.id)},
+                format="json",
+            )
+            raw_token = create_res.data["token"]
+            link_id = create_res.data["link"]["id"]
+            old_ct = ShareLink.objects.get(pk=link_id).token_encrypted
+
+        with override_settings(SHARE_LINK_ENCRYPTION_KEY=f"{new_key},{old_key}"):
+            call_command("rotate_share_link_keys")
+            new_ct = ShareLink.objects.get(pk=link_id).token_encrypted
+            self.assertNotEqual(old_ct, new_ct)
+
+        # Now decryptable using ONLY new_key!
+        with override_settings(SHARE_LINK_ENCRYPTION_KEY=new_key):
+            self.assertEqual(decrypt_share_token(new_ct), raw_token)
